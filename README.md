@@ -59,7 +59,7 @@ graph LR
 ```elixir
 def deps do
   [
-    {:crowd_control, "~> 0.5.0"}
+    {:crowd_control, "~> 0.5.1"}
   ]
 end
 ```

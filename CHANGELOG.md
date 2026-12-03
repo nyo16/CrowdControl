@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 — 2026-12-03
 
 - Repeated subscriptions still replay history but no longer multiply live deliveries.
   Sessions also release dead subscribers and maintain bounded history without copying
@@ -10,6 +10,8 @@
   requires a surviving sandbox and session record; a local crash ends the session.
 - Local credentials are handed to the subprocess over stdin rather than a
   temporary file. Forced termination no longer needs a credential-file cleanup sweep.
+- Local sessions drain remaining stdout before reporting EOF when the child exits,
+  so a fast-exiting CLI does not lose its final result.
 
 ## 0.5.0 — 2026-11-15
 
