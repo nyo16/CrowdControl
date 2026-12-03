@@ -5,16 +5,9 @@ defmodule CrowdControl.Backend.LocalTest do
   alias CrowdControl.Backend.Local
   alias CrowdControl.TestHelpers
 
-  # Backend.Local.destroy/1 merges two things Session used to do separately:
-  # cleanup_env_dir/1 (which ran in handle_cast(:eof, _)) and the reap/kill
-  # escalation (which ran in terminate/2). Calling the merged function at both
-  # sites is only safe if it is genuinely idempotent -- that equivalence is what
-  # these tests pin down.
   describe "destroy/1 idempotency" do
     test "is safe to call twice and does not re-run the kill escalation" do
       handle = exec_fake_cli(env: %{"FOO" => "bar"})
-      env_dir = handle.env_dir
-      assert File.dir?(env_dir)
 
       # fake_cli runs exactly one prompt cycle then exits, so driving a prompt
       # is what makes the subprocess finish on its own. That puts the first
@@ -23,7 +16,7 @@ defmodule CrowdControl.Backend.LocalTest do
       assert {:ok, _status} = Local.await_exit(handle, 5_000)
 
       assert :ok = Local.destroy(handle)
-      refute File.dir?(env_dir), "first destroy/1 must remove the env dir"
+      refute Process.alive?(handle.proc)
 
       # A second destroy/1 must not block on the kill escalation. That path
       # costs up to @kill_wait_timeout (1s) twice; the reap probe short-circuits
@@ -32,17 +25,13 @@ defmodule CrowdControl.Backend.LocalTest do
 
       assert elapsed_us < 500_000,
              "second destroy/1 took #{div(elapsed_us, 1000)}ms — it re-ran the kill escalation"
-
-      refute File.dir?(env_dir)
     end
 
     test "destroy/1 on a live subprocess escalates, and a repeat is still cheap" do
       handle = exec_fake_cli(env: %{"FAKE_CLI_SLEEP" => "30"})
-      env_dir = handle.env_dir
 
       assert Local.alive?(handle)
       assert :ok = Local.destroy(handle)
-      refute File.dir?(env_dir)
 
       TestHelpers.wait_until(fn -> not Local.alive?(handle) end)
 
@@ -55,37 +44,87 @@ defmodule CrowdControl.Backend.LocalTest do
     test "destroy/1 on a provisioned-but-never-exec'd handle is a no-op" do
       {:ok, handle} = Local.provision([])
       assert handle.proc == nil
-      assert handle.env_dir == nil
 
       assert :ok = Local.destroy(handle)
       assert :ok = Local.destroy(handle)
     end
   end
 
-  describe "env file mechanism" do
-    test "no env means no env dir (the release scrub runs inline, without one)" do
-      handle = exec_fake_cli([])
+  describe "credential handoff" do
+    test "large quoted environment and an immediate binary prompt reach separate consumers" do
+      value = String.duplicate("a'b", 10_000)
+      prompt = <<"not shell input\n", 0, 255, "end\n">>
+      {:ok, handle} = Local.provision([])
+      args = ["-c", ~s/printf %s "$TOKEN"; exec cat/]
+      {:ok, handle} = Local.exec(handle, "/bin/sh", args, %{"TOKEN" => value})
 
-      assert handle.env_dir == nil
-      assert handle.env_file == nil
-
-      Local.destroy(handle)
+      try do
+        :ok = Local.write(handle, prompt)
+        :ok = NetRunner.Process.close_stdin(handle.proc)
+        assert read_all(handle.proc, []) == value <> prompt
+      after
+        Local.destroy(handle)
+      end
     end
 
-    test "env dir is 0700 and env file is 0600" do
-      handle = exec_fake_cli(env: %{"SECRET" => "hunter2"})
+    for phase <- ["before", "after"] do
+      @phase phase
+      test "SIGKILL of the BEAM #{@phase} env handoff leaves no child or credential staging" do
+        # A short private TMPDIR also fits Darwin's Unix socket path limit.
+        dir = Path.join("/tmp", "cc-" <> Base.encode16(:crypto.strong_rand_bytes(8)))
+        File.mkdir!(dir)
+        File.chmod!(dir, 0o700)
+        on_exit(fn -> File.rm_rf!(dir) end)
+        File.mkdir!(Path.join(dir, "cc_env_unrelated"))
 
-      assert {:ok, %File.Stat{mode: dir_mode}} = File.stat(handle.env_dir)
-      assert Bitwise.band(dir_mode, 0o777) == 0o700
+        script = Path.expand("../../support/local_crash_probe.exs", __DIR__)
 
-      # The wrapper rm's the env file after sourcing it, so it may already be
-      # gone; if it is still there it must not be group/world readable.
-      case File.stat(handle.env_file) do
-        {:ok, %File.Stat{mode: file_mode}} -> assert Bitwise.band(file_mode, 0o077) == 0
-        {:error, :enoent} -> :ok
+        argv = [
+          "--erl",
+          "+S 2:2",
+          "-pa",
+          :code.lib_dir(:crowd_control, :ebin),
+          "-pa",
+          :code.lib_dir(:net_runner, :ebin),
+          script,
+          @phase
+        ]
+
+        port =
+          Port.open({:spawn_executable, System.find_executable("elixir")}, [
+            :binary,
+            :exit_status,
+            {:line, 1_024},
+            args: argv,
+            env: [{~c"TMPDIR", String.to_charlist(dir)}]
+          ])
+
+        secret = Base.url_encode64(:crypto.strong_rand_bytes(32))
+        true = Port.command(port, secret <> "\n")
+
+        try do
+          assert_receive {^port, {:data, {:eol, "READY " <> ids}}}, 10_000
+          [vm, shepherd] = String.split(ids)
+          {children, 0} = System.cmd("pgrep", ["-P", shepherd])
+          [cli] = String.split(children)
+          pids = Enum.join([cli, shepherd], ",")
+          {argv, 0} = System.cmd("ps", ["-ww", "-p", pids, "-o", "command="])
+          refute argv =~ secret
+          assert File.ls!(dir) == ["cc_env_unrelated"]
+
+          assert {_, 0} = System.cmd("kill", ["-KILL", vm])
+          assert_receive {^port, {:exit_status, status}}, 5_000
+          assert status != 0
+
+          TestHelpers.wait_until(fn ->
+            match?({_, 1}, System.cmd("ps", ["-p", pids, "-o", "pid="]))
+          end)
+
+          assert File.ls!(dir) == ["cc_env_unrelated"]
+        after
+          if Port.info(port), do: Port.close(port)
+        end
       end
-
-      Local.destroy(handle)
     end
   end
 
@@ -127,6 +166,14 @@ defmodule CrowdControl.Backend.LocalTest do
       assert_receive {:cast, :eof}, 5_000
 
       Local.destroy(handle)
+    end
+  end
+
+  defp read_all(proc, acc) do
+    case NetRunner.Process.read(proc) do
+      {:ok, chunk} -> read_all(proc, [chunk | acc])
+      :eof -> acc |> Enum.reverse() |> IO.iodata_to_binary()
+      {:error, :process_exited} -> acc |> Enum.reverse() |> IO.iodata_to_binary()
     end
   end
 

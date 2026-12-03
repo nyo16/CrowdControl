@@ -2,19 +2,14 @@ defmodule CrowdControl.Backend.Local do
   @moduledoc """
   Runs the CLI as a local subprocess via `NetRunner`.
 
-  This is the default backend and it is behaviour-preserving: every mechanism
-  here — the env-file indirection, the reap-probe/SIGTERM/SIGKILL escalation,
-  the blocking reader loop — moved out of `CrowdControl.Session` unchanged when
-  the `CrowdControl.Backend` behaviour was introduced.
+  ## Local credential handoff
 
-  ## Env vars never appear in argv
-
-  Environment variables are written to a `0600` file in a `0700` directory,
-  sourced by a wrapper shell, and `rm`'d before the CLI is `exec`'d. Passing
-  them on the command line instead would expose secrets — `ANTHROPIC_API_KEY`
-  among them — to any user who can run `ps`. Remote backends have first-class
-  env injection and no local `ps` to hide from, so **only this backend uses the
-  env-file mechanism**.
+  When environment overrides are needed, a noninteractive shell reads a
+  bootstrap command from a pipe. Values are quoted for that shell, never
+  written to a staging file or passed in argv. The shell acknowledges the
+  bootstrap before any CLI input is sent, then replaces itself with the CLI.
+  As with any environment injection, the CLI and processes privileged to
+  inspect its environment can read those values.
 
   ## A release's environment is not inherited
 
@@ -22,12 +17,11 @@ defmodule CrowdControl.Backend.Local do
   environment. Inside a `mix release` that includes `RELEASE_COOKIE` (the
   distribution cookie), the other `RELEASE_*` boot variables, `BINDIR`,
   `ROOTDIR`, `EMU`, `PROGNAME`, and a `PATH` led by the release's `bin` and
-  `erts-*/bin`. The wrapper shell therefore always runs (even with an empty
-  env), and first `unset`s those names and exports a `PATH` without the
+  `erts-*/bin`. When scrubbing is needed the wrapper runs even with an empty
+  env. It first `unset`s those names and exports a `PATH` without the
   release entries (see `CrowdControl.Backend.Shell.release_scrub/1`); only
-  then does it source the env file, so an explicit `:env` value can still set
-  a scrubbed name. Pass `release_env: :inherit` to opt out and hand the CLI
-  the release's environment unchanged.
+  then are explicit `:env` entries applied, so they can set a scrubbed name.
+  Pass `release_env: :inherit` to opt out of scrubbing the release environment.
 
   ## No reattach
 
@@ -49,13 +43,11 @@ defmodule CrowdControl.Backend.Local do
   @reap_probe_timeout 50
   @kill_wait_timeout 1_000
 
-  defstruct [:proc, :env_dir, :env_file, opts: []]
+  defstruct [:proc, release_env: :scrub]
 
   @type t :: %__MODULE__{
           proc: pid() | nil,
-          env_dir: Path.t() | nil,
-          env_file: Path.t() | nil,
-          opts: keyword()
+          release_env: :scrub | :inherit
         }
 
   @doc false
@@ -65,25 +57,25 @@ defmodule CrowdControl.Backend.Local do
   @impl true
   def provision(opts) do
     case Keyword.get(opts, :release_env, :scrub) do
-      mode when mode in [:scrub, :inherit] -> {:ok, %__MODULE__{opts: opts}}
+      mode when mode in [:scrub, :inherit] -> {:ok, %__MODULE__{release_env: mode}}
       other -> {:error, {:invalid_option, {:release_env, other}}}
     end
   end
 
   @impl true
   def exec(%__MODULE__{} = handle, executable, args, env) do
-    scrub = release_scrub(handle.opts)
-    {cmd, cmd_args, env_dir, env_file} = wrap_with_env(executable, args, env, scrub)
+    {cmd, argv, bootstrap} = command(executable, args, env, release_scrub(handle.release_env))
 
-    # NetRunner.Process.start_link/2 links to the CALLING process, so this must
-    # be invoked from inside Session.init/1 for the link to land on the session.
-    case NetRunner.Process.start_link(cmd, cmd_args) do
-      {:ok, proc} ->
-        {:ok, %{handle | proc: proc, env_dir: env_dir, env_file: env_file}}
+    # The caller owns the linked NetRunner process throughout the handoff.
+    with {:ok, proc} <- NetRunner.Process.start_link(cmd, argv) do
+      case Backend.safe(fn -> handoff(proc, bootstrap) end, {:error, :env_handoff_failed}) do
+        :ok ->
+          {:ok, %{handle | proc: proc}}
 
-      {:error, reason} ->
-        cleanup_env_dir(env_dir)
-        {:error, reason}
+        {:error, _} = error ->
+          shutdown_process(proc)
+          error
+      end
     end
   end
 
@@ -110,11 +102,7 @@ defmodule CrowdControl.Backend.Local do
   def alive?(%__MODULE__{}), do: false
 
   @impl true
-  def destroy(%__MODULE__{} = handle) do
-    shutdown_process(handle.proc)
-    cleanup_env_dir(handle.env_dir)
-    :ok
-  end
+  def destroy(%__MODULE__{proc: proc}), do: shutdown_process(proc)
 
   @impl true
   def list_live(_opts), do: {:ok, []}
@@ -125,7 +113,7 @@ defmodule CrowdControl.Backend.Local do
   # --- Private ---
 
   defp reader_loop(proc, session_pid) do
-    case NetRunner.Process.read(proc) do
+    case Backend.safe(fn -> NetRunner.Process.read(proc) end, :eof) do
       {:ok, data} ->
         GenServer.cast(session_pid, {:stdout_data, data})
         reader_loop(proc, session_pid)
@@ -138,33 +126,54 @@ defmodule CrowdControl.Backend.Local do
     end
   end
 
-  defp release_scrub(opts) do
-    case Keyword.get(opts, :release_env, :scrub) do
-      :inherit -> {[], nil}
-      :scrub -> Shell.release_scrub(System.get_env())
+  defp release_scrub(:inherit), do: {[], nil}
+  defp release_scrub(:scrub), do: Shell.release_scrub(System.get_env())
+
+  defp command(executable, args, env, {[], nil}) when map_size(env) == 0,
+    do: {executable, args, nil}
+
+  defp command(executable, args, env, scrub) when map_size(env) == 0 do
+    script = scrub_prefix(scrub) <> ~s(exec "$@")
+    {"/bin/sh", ["-c", script, "sh", executable | args], nil}
+  end
+
+  defp command(executable, args, env, scrub) do
+    exports = Enum.map(env, fn {k, v} -> [" ", Shell.escape(k <> "=" <> v)] end)
+
+    # Parse the entire compound command before acknowledging. Even on exec
+    # failure, exit rather than returning to a shell that reads CLI prompts.
+    script = [
+      "{ ",
+      scrub_prefix(scrub),
+      "export",
+      exports,
+      ~s/ && printf . && exec "$@"; exit 1; }\n/
+    ]
+
+    {"/bin/sh", ["-s", "--", executable | args], IO.iodata_to_binary(script)}
+  end
+
+  defp handoff(_proc, nil), do: :ok
+
+  defp handoff(proc, script) do
+    # Never let shell input buffering read ahead into the first prompt, or a
+    # coalesced stdout read consume the CLI's first byte along with the ack.
+    with :ok <- write_bootstrap(proc, script),
+         {:ok, "."} <- NetRunner.Process.read(proc, 1) do
+      :ok
+    else
+      _ -> {:error, :env_handoff_failed}
     end
   end
 
-  # Nothing to export and nothing to scrub means there is nothing for a wrapper
-  # to do, so the CLI is spawned directly. Under a running BEAM that only
-  # happens with `release_env: :inherit`: `erl` itself exports BINDIR, ROOTDIR,
-  # EMU and PROGNAME.
-  defp wrap_with_env(executable, args, env, {[], nil}) when map_size(env) == 0 do
-    {executable, args, nil, nil}
+  # POSIX pipes guarantee atomic writes up to 512 bytes on all supported
+  # hosts. Keep each retry under backpressure a whole write, never a prefix.
+  defp write_bootstrap(proc, <<chunk::binary-size(512), rest::binary>>) do
+    with :ok <- NetRunner.Process.write(proc, chunk), do: write_bootstrap(proc, rest)
   end
 
-  # The scrub runs first so that an explicit `:env` entry can still set a
-  # scrubbed name (PATH included). It is inline rather than in the env file
-  # because it carries no secret: variable *names* and the PATH. The env file
-  # stays reserved for `:env` values and is only created when there are some.
-  defp wrap_with_env(executable, args, env, scrub) do
-    {env_dir, env_file} = write_env_file(env)
-    escaped_args = Enum.map_join([executable | args], " ", &Shell.escape/1)
-
-    shell_cmd = scrub_prefix(scrub) <> source_prefix(env_file) <> "exec #{escaped_args}"
-
-    {"/bin/sh", ["-c", shell_cmd], env_dir, env_file}
-  end
+  defp write_bootstrap(_proc, <<>>), do: :ok
+  defp write_bootstrap(proc, tail), do: NetRunner.Process.write(proc, tail)
 
   # `Shell.release_scrub/1` only returns names that are valid shell
   # identifiers, so they are safe to interpolate unquoted.
@@ -172,40 +181,6 @@ defmodule CrowdControl.Backend.Local do
     unset_cmd = if unset == [], do: "", else: "unset #{Enum.join(unset, " ")}; "
     path_cmd = if path, do: "PATH=#{Shell.escape(path)}; export PATH; ", else: ""
     unset_cmd <> path_cmd
-  end
-
-  defp source_prefix(nil), do: ""
-
-  defp source_prefix(env_file),
-    do: ". #{Shell.escape(env_file)} && rm -f #{Shell.escape(env_file)} && "
-
-  defp write_env_file(env) when map_size(env) == 0, do: {nil, nil}
-
-  # sobelow_skip ["Traversal.FileModule"]
-  defp write_env_file(env) do
-    random = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
-    dir = Path.join(System.tmp_dir!(), "cc_env_#{random}")
-    File.mkdir_p!(dir)
-    File.chmod!(dir, 0o700)
-
-    path = Path.join(dir, "env.sh")
-
-    content =
-      Enum.map_join(env, "\n", fn {k, v} ->
-        "export #{k}=#{Shell.escape(v)}"
-      end)
-
-    File.write!(path, content <> "\n")
-    File.chmod!(path, 0o600)
-    {dir, path}
-  end
-
-  defp cleanup_env_dir(nil), do: :ok
-
-  # sobelow_skip ["Traversal.FileModule"]
-  defp cleanup_env_dir(dir) do
-    _ = File.rm_rf(dir)
-    :ok
   end
 
   # Idempotent by construction: for an already-exited subprocess the reap probe
@@ -223,7 +198,8 @@ defmodule CrowdControl.Backend.Local do
       _ -> escalate_kill(proc)
     end
 
-    :ok
+    # The OS exit alone does not stop NetRunner's GenServer or close its FDs.
+    Backend.safe(fn -> GenServer.stop(proc, :normal) end, :ok)
   end
 
   defp escalate_kill(proc) do

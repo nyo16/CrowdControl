@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Repeated subscriptions still replay history but no longer multiply live deliveries.
+  Sessions also release dead subscribers and maintain bounded history without copying
+  the entire window for each new message.
+- If a fleet start reports failures, it stops the sessions that reported a successful start.
+- A crashed session no longer starts its initial command again. Remote recovery
+  requires a surviving sandbox and session record; a local crash ends the session.
+- Local credentials are handed to the subprocess over stdin rather than a
+  temporary file. Forced termination no longer needs a credential-file cleanup sweep.
+
 ## 0.5.0 — 2026-11-15
 
 ### Added

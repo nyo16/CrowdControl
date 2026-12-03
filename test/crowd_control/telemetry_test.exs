@@ -274,6 +274,7 @@ defmodule CrowdControl.TelemetryTest do
       Session.start_link(backend: {Mock, mock: ctl}, executable: "claude", timeout: 10_000)
 
     key = :sys.get_state(pid).store_key
+    on_exit(fn -> CrowdControl.Store.delete(key) end)
 
     assert {{%RuntimeError{message: "transport bug"}, _stack}, _call} =
              catch_exit(Session.send_prompt(pid, "hi"))
@@ -284,7 +285,6 @@ defmodule CrowdControl.TelemetryTest do
                     %{store_key: ^key, kind: :exit, reason: {%RuntimeError{}, _}}}
 
     refute_received {:event, [:crowd_control, :session, :stop], _, %{store_key: ^key}}
-    assert Mock.destroy_count(ctl) == 1
   end
 
   test "a stray message no longer crashes the session" do

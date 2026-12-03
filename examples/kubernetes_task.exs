@@ -4,7 +4,7 @@
 #   CC_K8S_TASKS=5 CC_K8S_NAMESPACE=sandboxes mix run examples/kubernetes_task.exs
 #
 # Needs a reachable cluster (`kubectl get nodes` works) and the optional
-# `{:kubereq, "~> 0.4.4"}` dependency. It needs **no API key and no custom
+# `{:kubereq, "~> 0.4.5"}` dependency. It needs **no API key and no custom
 # image**: the CLI inside each Pod is a `sh` loop that speaks the same
 # stream-json protocol Claude Code does, wired in through the public
 # `CrowdControl.Agent` behaviour. That is the whole trick this example is for --

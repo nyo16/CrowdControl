@@ -5,9 +5,10 @@ Thanks for considering a contribution!
 ## Development setup
 
 ```sh
-# Elixir 1.18 + OTP 27 (mise / asdf both work)
-mise install elixir@1.18.3 erlang@27.3
-# or:  asdf install
+# Elixir 1.20 + OTP 29 is what CI runs (mise / asdf both work); the minimum is
+# Elixir 1.19, which mix.exs requires and CI tests on OTP 28
+mise install elixir@1.20.2 erlang@29.0.3
+# or:  asdf install elixir 1.20.2 && asdf install erlang 29.0.3
 
 mix deps.get
 mix compile
@@ -22,19 +23,56 @@ mix format --check-formatted
 mix compile --warnings-as-errors
 mix credo --strict
 mix dialyzer
-mix sobelow --skip
+mix sobelow --exit --skip
 mix hex.audit
 mix deps.audit
 mix test
 mix coveralls.html      # open cover/excoveralls.html
 mix docs                # open doc/index.html
+mix crowd_control.contract   # needs a `claude` binary on PATH (or CC_CONTRACT_BIN); no API key
 ```
 
-Integration tests are tagged `:integration` and excluded by default:
+CI also compiles the package as a consumer with none of the optional
+dependencies (`:req`, `:kubereq`, `:gcp_compute`) and fails on any warning, and
+checks the nested `sandboxd` project on its own:
 
 ```sh
-mix test --only integration
+cd sandboxd
+mix deps.get
+mix compile --warnings-as-errors
+mix format --check-formatted
+mix test
 ```
+
+Tests that need a live substrate are tagged `:docker`, `:k8s`, `:omp`,
+`:sandboxd`, `:compose`, `:gce` (billable: creates a real spot VM) and
+`:vector`, and are excluded by default (see `test/test_helper.exs`):
+
+```sh
+mix test --include docker
+```
+
+### Reproduce the local lifecycle and throughput checks
+
+From the repository root, run `mix test test/smoke --trace`. This uses local
+subprocess fixtures: no model credentials, Docker daemon or cloud account.
+The tests exercise batch rollback, repeated starts and stops, subscriber churn
+and a stream larger than the history window. The stream timing includes process
+startup and JSON decoding; compare the same workload on the same host, not
+against a universal messages-per-second target.
+
+For a longer run, `CC_SOAK_WAVES=60 MIX_ENV=test mix run test/smoke/resource_soak.exs`
+starts a dedicated VM. Wave zero warms caches. Each wave completes one turn,
+expires one session and kills another; it fails on a surviving owned CLI, reader,
+temp entry, store record or occupied slot. It reports successful-turn latency,
+open descriptors (`/proc` on Linux, `lsof` on macOS) and total BEAM memory.
+Compare trends after warm-up; allocator fluctuations alone are not evidence of a leak.
+
+For live coverage, `mix crowd_control.contract` checks Claude’s flags and frames
+without sending a prompt. `mix test --only omp test/crowd_control/agent/omp_provider_integration_test.exs`
+uses a real omp binary and a loopback model endpoint. Run Docker and Kubernetes
+tests only against disposable local infrastructure: some Kubernetes tests sweep
+residue from previous runs. A passing local run is not evidence of cloud cleanup.
 
 ## Security-sensitive changes
 
@@ -43,10 +81,8 @@ exercises the adversarial input:
 
 - `CrowdControl.CLI.sanitize_path!/1`
 - `CrowdControl.CLI.build_env/1` / `validate_env!/1`
-- `CrowdControl.Backend.Shell.escape/1` — the single shell escaper, used by
-  both the local env-file mechanism and the Docker backend's prompt writes.
-  There must never be a second one.
-- `CrowdControl.Backend.Local`'s env-file generation (`write_env_file/1`)
+- `CrowdControl.Backend.Shell.escape/1` — the shared escaper for shell command construction.
+- `CrowdControl.Backend.Local`'s environment handoff — do not expose secrets in argv.
 - `CrowdControl.Backend.Docker`'s exec construction — secrets go in the exec
   API's `Env` array and must never be interpolated into the command string
 - `CrowdControl.Protocol.decode_line/1`
@@ -69,7 +105,7 @@ If you believe you have found a vulnerability, please follow
 ## PR checklist
 
 - [ ] `mix format` clean
-- [ ] CI is green (compile, format, credo, test, dialyzer, sobelow, audit, coverage, docs)
+- [ ] CI is green (compile, optional-deps consumer, format, credo, test, dialyzer, sobelow, audit, coverage, docs, CLI contract, sandboxd)
 - [ ] CHANGELOG.md updated under `## Unreleased`
 - [ ] New public functions have `@doc` and `@spec`
 - [ ] Security-sensitive changes have adversarial tests
@@ -83,10 +119,12 @@ distinction is worth reading once.
 *also* attaches the agent tarballs to the GitHub release. The publish job runs in
 the `hex` environment, which holds `HEX_API_KEY`, admits `v*` tags only, and
 waits for a required reviewer: approve the pending deployment on the workflow
-run once every other job is green.
+run once every other job is green. The tag must be a semantic version, and
+`CHANGELOG.md` must already have a `## <version>` heading for it (rename
+`## Unreleased` before tagging), or the job refuses to publish.
 
 ```bash
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.5.1 && git push origin v0.5.1
 ```
 
 **`sandboxd-v*` — the agent tarball only.** Builds

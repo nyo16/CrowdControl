@@ -174,13 +174,10 @@ defmodule CrowdControl.Session do
   merely changed shape.
   """
 
-  # :transient, not :temporary. `:temporary` is right when the OS process dies
-  # with the GenServer -- and exactly backwards when a *billed* remote sandbox
-  # outlives it. A transient child is restarted on abnormal exit, which is what
-  # gives CrowdControl.Reaper a session to reattach the surviving sandbox to.
-  # Normal exits (`:normal`, `:shutdown`) are still not restarted, so an ordinary
-  # completed session does not respawn and does not hold a `:max_children` slot.
-  use GenServer, restart: :transient
+  # A fresh start provisions a sandbox and may submit a paid prompt. Never
+  # replay it, or restart a recovery child with its old cursor. The reaper
+  # starts a new attachment from the store if the sandbox survived.
+  use GenServer, restart: :temporary
 
   require Logger
 
@@ -248,10 +245,10 @@ defmodule CrowdControl.Session do
     status: :starting,
     exited: false,
     persist?: false,
-    subscribers: [],
+    subscribers: %{},
     buffer: "",
     byte_offset: 0,
-    messages: [],
+    messages: :queue.new(),
     message_count: 0,
     prompt_seq: 0,
     # The highest turn a result has been attributed to; prompts above it are
@@ -285,7 +282,9 @@ defmodule CrowdControl.Session do
   # --- Public API ---
 
   @doc "Start a session linked to the caller."
-  @spec start_link(keyword()) :: GenServer.on_start()
+  @spec start_link(keyword() | {:recover, String.t(), Backend.handle()}) :: GenServer.on_start()
+  def start_link({:recover, key, handle}), do: start_attachment(key, handle, nil)
+
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts)
   end
@@ -550,15 +549,37 @@ defmodule CrowdControl.Session do
   @doc """
   Start a session that takes over a sandbox which outlived its previous session.
 
-  `record` comes from `CrowdControl.Store`. Used by `CrowdControl.Reaper`; you
-  rarely call this directly.
+  `record` supplies the handle and, if the key is absent from the store, the
+  cursor. An existing store record takes precedence over a caller's snapshot.
+  Only one session on this node can hold the key.
   """
   @spec start_reattached(Store.t()) :: GenServer.on_start()
   def start_reattached(record) do
-    GenServer.start_link(__MODULE__, {:reattach, record})
+    start_attachment(record.key, record.handle, record)
+  end
+
+  @doc false
+  def attached?(key), do: GenServer.whereis(attachment_name(key)) != nil
+
+  defp attachment_name(key), do: {:via, Registry, {CrowdControl.SessionRegistry, key}}
+
+  defp start_attachment(key, handle, supplied_record) do
+    GenServer.start_link(__MODULE__, {:recover, key, handle, supplied_record},
+      name: attachment_name(key)
+    )
   end
 
   @impl true
+  def init({:recover, key, live_handle, supplied_record}) do
+    # The previous session could have advanced the cursor, or stopped cleanly,
+    # since the sweep listed records. Read only after claiming the key.
+    case Store.get(key) do
+      {:ok, record} -> init({:reattach, %{record | handle: live_handle}})
+      :error when is_nil(supplied_record) -> :ignore
+      :error -> init({:reattach, supplied_record})
+    end
+  end
+
   def init({:reattach, record}) do
     backend = record.backend
     cursor = %{byte_offset: record.byte_offset, buffer: record.buffer}
@@ -569,7 +590,7 @@ defmodule CrowdControl.Session do
     )
 
     with {:ok, handle} <- backend.reattach(record.handle, cursor),
-         {:ok, reader} <- reader_or_destroy(backend, handle, cursor) do
+         {:ok, reader} <- backend.start_reader(handle, self(), cursor) do
       agent = Agent.resolve(record.opts)
       # The record holds the scrubbed opts, `backend: {mod, config}` tuple
       # included, so merging them again yields what init/1 ran with, minus the
@@ -601,9 +622,6 @@ defmodule CrowdControl.Session do
         # the two rejoin exactly.
         buffer: record.buffer,
         byte_offset: record.byte_offset,
-        # Subscribers are pids from a previous VM state and are meaningless now.
-        # Callers re-subscribe/1; this is expected, not a gap.
-        subscribers: [],
         status: :running,
         control: merged |> Control.new(agent) |> Control.restore(Map.get(record, :control))
       }
@@ -628,6 +646,12 @@ defmodule CrowdControl.Session do
     # Minted before provisioning so the sandbox can be labelled with it. See
     # CrowdControl.Store's "Two different ids" -- this is not the CLI's id.
     store_key = Store.new_key()
+    persist? = Backend.reattachable?(backend)
+
+    if persist? do
+      {:ok, _} = Registry.register(CrowdControl.SessionRegistry, store_key, nil)
+    end
+
     backend_opts = Keyword.put(backend_opts, :session_key, store_key)
 
     # This MUST be resolved the same way the backend resolves the owner it stamps
@@ -668,7 +692,7 @@ defmodule CrowdControl.Session do
         reader: reader,
         store_key: store_key,
         owner: owner,
-        persist?: Backend.reattachable?(backend),
+        persist?: persist?,
         opts: persisted_opts(opts, backend_opts),
         agent_opts: backend_opts,
         timeout: Keyword.get(opts, :timeout, @default_timeout),
@@ -700,6 +724,10 @@ defmodule CrowdControl.Session do
   # timeout minutes later: for omp it means no `get_state`, so no session id
   # and no `{:system_init, _}` ever.
   defp start_turn(state, opts) do
+    # Publish the handle before a handshake or prompt can reach the sandbox.
+    # If a write's outcome is unknown after a crash, recovery never repeats it.
+    persist(state)
+
     case write_init_frames(state) do
       {:ok, state} ->
         state = session_started(state)
@@ -714,7 +742,12 @@ defmodule CrowdControl.Session do
   end
 
   defp maybe_prompt(state, nil), do: state
-  defp maybe_prompt(state, prompt), do: do_send_prompt(state, prompt)
+
+  defp maybe_prompt(state, prompt) do
+    state = do_send_prompt(state, prompt)
+    persist(state)
+    state
+  end
 
   # provision -> exec -> start_reader, tearing down whatever was created if a
   # later step fails. Without the destroy/1 on the error paths, a backend that
@@ -875,11 +908,12 @@ defmodule CrowdControl.Session do
 
   def handle_call({:subscribe, pid}, _from, state) do
     replay_history(state, pid)
-    {:reply, :ok, %{state | subscribers: [pid | state.subscribers]}}
+    subscribers = Map.put_new_lazy(state.subscribers, pid, fn -> Process.monitor(pid) end)
+    {:reply, :ok, %{state | subscribers: subscribers}}
   end
 
   def handle_call(:get_messages, _from, state) do
-    {:reply, Enum.reverse(state.messages), state}
+    {:reply, :queue.to_list(state.messages), state}
   end
 
   def handle_call(:stop, _from, state) do
@@ -983,7 +1017,7 @@ defmodule CrowdControl.Session do
     end
 
     # Destroy before broadcasting: a subscriber that receives {:exit, _} is
-    # entitled to assume the sandbox and its env file are already gone.
+    # entitled to assume backend teardown has already run.
     state = destroy_backend(state)
     broadcast(state, {:exit, exit_status})
     {:noreply, state}
@@ -1055,6 +1089,11 @@ defmodule CrowdControl.Session do
     |> noreply()
   end
 
+  def handle_info({:DOWN, ref, :process, pid, _}, state)
+      when :erlang.map_get(pid, state.subscribers) == ref do
+    {:noreply, %{state | subscribers: Map.delete(state.subscribers, pid)}}
+  end
+
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     case Enum.find(state.control.tasks, fn {_key, {_pid, mref}} -> mref == ref end) do
       nil ->
@@ -1065,8 +1104,7 @@ defmodule CrowdControl.Session do
     end
   end
 
-  # A stray message (a late reply to a call that timed out, a monitor nobody
-  # asked about) is not worth the sandbox: crashing here would destroy it.
+  # A late reply to a timed-out call, for example, is not a session failure.
   def handle_info(message, state) do
     Logger.debug("Session ignored an unexpected message: #{inspect(message, limit: 10)}")
     {:noreply, state}
@@ -1074,7 +1112,14 @@ defmodule CrowdControl.Session do
 
   @impl true
   def terminate(reason, state) do
-    state = destroy_backend(state)
+    if state.persist? and not clean_exit?(reason) do
+      # Don't let a callback exception destroy a recoverable sandbox. Its
+      # last committed cursor, not this process's in-flight state, is durable.
+      shutdown_control(state)
+    else
+      destroy_backend(state)
+    end
+
     session_stopped(state, reason)
     :ok
   end
@@ -1427,31 +1472,18 @@ defmodule CrowdControl.Session do
 
   defp init_version_gate(_state, _init), do: :ok
 
-  # Append `msg` to the newest-first `messages` list, capping retention at
-  # `max_messages`. Subscribers still receive every message live; this bounds
-  # only the in-memory history returned by `get_messages/1`.
-  defp accumulate(state, msg) do
-    count = state.message_count + 1
-    messages = [msg | state.messages]
+  defp accumulate(%{max_messages: 0} = state, _msg), do: state
 
-    if count > state.max_messages do
-      # Prepend then drop the oldest (tail) so retention stays a bounded,
-      # newest-first window. Correct even for max_messages == 0 (trims to []).
-      %{
-        state
-        | messages: trim_oldest(messages, state.max_messages),
-          message_count: state.max_messages
-      }
-    else
-      %{state | messages: messages, message_count: count}
-    end
+  defp accumulate(%{message_count: count, max_messages: count} = state, msg) do
+    %{state | messages: :queue.in(msg, :queue.drop(state.messages))}
   end
 
-  # `messages` is newest-first, so the newest `n` entries are simply the head.
-  defp trim_oldest(messages, n), do: Enum.take(messages, n)
+  defp accumulate(state, msg) do
+    %{state | messages: :queue.in(msg, state.messages), message_count: state.message_count + 1}
+  end
 
   defp broadcast(state, message) do
-    Enum.each(state.subscribers, fn pid ->
+    Enum.each(state.subscribers, fn {pid, _ref} ->
       send(pid, {:crowd_control, self(), message})
     end)
   end
@@ -1465,7 +1497,7 @@ defmodule CrowdControl.Session do
   # reattach they are the only way a new subscriber learns of them.
   defp replay_history(state, pid) do
     state.messages
-    |> Enum.reverse()
+    |> :queue.to_list()
     |> Enum.each(&send(pid, {:crowd_control, self(), &1}))
 
     for {{id, _offset}, %{status: :deferred} = entry} <- Control.ordered(state.control) do

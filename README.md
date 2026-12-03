@@ -1,6 +1,6 @@
 # CrowdControl
 
-[![CI](https://github.com/nikoma/crowd_control/actions/workflows/ci.yml/badge.svg)](https://github.com/nikoma/crowd_control/actions/workflows/ci.yml)
+[![CI](https://github.com/nyo16/CrowdControl/actions/workflows/ci.yml/badge.svg)](https://github.com/nyo16/CrowdControl/actions/workflows/ci.yml)
 [![Hex.pm](https://img.shields.io/hexpm/v/crowd_control.svg)](https://hex.pm/packages/crowd_control)
 [![HexDocs](https://img.shields.io/badge/hex-docs-blue.svg)](https://hexdocs.pm/crowd_control)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/nyo16/CrowdControl/blob/master/LICENSE)
@@ -240,9 +240,8 @@ CrowdControl.run("Review this diff",
   approval_mode: "yolo"
 )
 
-# Authenticated endpoint. The key is passed through the same 0600 env-file
-# channel as every other credential — it is never written into models.yml
-# and never appears in argv or `ps`.
+# Authenticated endpoint. The key reaches the CLI through its environment,
+# never through models.yml or the process arguments.
 CrowdControl.run("Review this diff",
   agent: :omp,
   custom_provider: [
@@ -276,7 +275,8 @@ CrowdControl.run_many("Explain recursion", [
 
 Spec keys: `:base_url` (required), `:id` (default `"vllm"`, and the `provider/`
 prefix in `:model`), `:api` (`"openai-completions"`, `"openai-responses"`, or
-`"anthropic-messages"`), `:api_key`, `:api_key_env`, `:models`, `:headers`.
+`"anthropic-messages"`), `:api_key`, `:api_key_env`, `:models`, `:headers`,
+`:inherit_auth`.
 
 The generated directory is content-addressed, so every session in a fan-out
 sharing one spec shares one directory. Build it yourself with
@@ -290,7 +290,9 @@ lifecycle, and `remove_provider_dir/1` to delete it.
 > endpoint; add `inherit_auth: true` when you want the logins back (see
 > [Authentication](#authentication)). `~/.omp` itself (skills, plugins) is
 > unaffected. For the Docker and Kubernetes backends the directory must exist
-> *inside* the sandbox: mount your own and pass `:agent_dir`.
+> *inside* the sandbox: mount your own and pass `:agent_dir`. On
+> `Backend.Sandboxd`, `sandbox_agent_dir: true` ships the rendered `models.yml`
+> into the sandbox instead.
 
 ### Tuning prefill against a self-hosted endpoint
 
@@ -408,14 +410,14 @@ CrowdControl.run("Debug this",
 ```elixir
 # Load a custom settings JSON file
 CrowdControl.run("Fix the tests",
-  settings: "/config/claude_settings.json",
+  settings_file: "/config/claude_settings.json",
   add_dir: "/workspace",
   permission_mode: "bypassPermissions"
 )
 
 # Inline settings as JSON string
 CrowdControl.run("Audit this code",
-  settings: ~s({"permissions":{"allow":["Read","Bash(git:*)"],"deny":["Edit","Write"]}}),
+  settings_json: ~s({"permissions":{"allow":["Read","Bash(git:*)"],"deny":["Edit","Write"]}}),
   add_dir: "/workspace"
 )
 
@@ -460,7 +462,7 @@ CrowdControl.run_many("Review this PR", [
 # Bare mode (skip hooks, LSP, plugins, auto-memory)
 CrowdControl.run("Quick analysis",
   bare: true,
-  settings: "/config/claude_settings_permissive.json",
+  settings_file: "/config/claude_settings_permissive.json",
   add_dir: "/workspace",
   permission_mode: "bypassPermissions"
 )
@@ -500,7 +502,8 @@ CrowdControl.collect(sessions, 600_000, budget_usd: 5.0)
 ```
 
 The fleet budget sums each session's latest `total_cost_usd`, which the CLI
-counts for its whole process. Against a non-Anthropic endpoint the CLI prices
+counts for its whole process (for an omp session, the sum of its per-turn
+costs). Against a non-Anthropic endpoint the CLI prices
 tokens by a table that does not know the model, so the number means nothing
 there.
 
@@ -680,9 +683,9 @@ CrowdControl.start_session(
 ## Authentication
 
 Every credential below reaches the CLI through the session's **environment**, never
-through argv: a `0600` env file that is sourced and deleted before the CLI starts
-(`Backend.Local`), or the exec `Env` array (Docker, Kubernetes). Nothing shows up in
-`ps`.
+through argv. Local launches hand environment overrides over stdin without staging a file. Kubernetes
+sources and unlinks a `0600` file written over exec stdin; Docker uses the
+exec `Env` array; Sandboxd uses the body of the agent's exec request.
 
 ### Which option do I pass?
 
@@ -907,7 +910,7 @@ The container is security-hardened out of the box:
 docker build -t crowd_control .
 
 # Pin a specific Claude Code version
-docker build --build-arg CLAUDE_CODE_VERSION=1.0.16 -t crowd_control .
+docker build --build-arg CLAUDE_CODE_VERSION=2.1.268 -t crowd_control .
 ```
 
 ### Run with API key
@@ -953,13 +956,13 @@ Use them directly or as a starting point:
 ```elixir
 # Use built-in template
 CrowdControl.run("Review this",
-  settings: "/config/templates/claude_settings_permissive.json",
+  settings_file: "/config/templates/claude_settings_permissive.json",
   add_dir: "/workspace"
 )
 
 # Use your own mounted config
 CrowdControl.run("Analyze with MCP tools",
-  settings: "/config/my_settings.json",
+  settings_file: "/config/my_settings.json",
   mcp_config: "/config/my_mcp.json",
   add_dir: "/workspace"
 )
@@ -979,7 +982,7 @@ docker run -it \
 ```elixir
 # Full-featured session with subscription auth, config, MCP, and plugins
 CrowdControl.run("Deep code review",
-  settings: "/config/claude_settings.json",
+  settings_file: "/config/claude_settings.json",
   mcp_config: "/config/mcp_servers.json",
   plugin_dir: "/plugins/my-plugin",
   add_dir: "/workspace",
@@ -1172,6 +1175,8 @@ CrowdControl.start_session(
 | `:max_stream_bytes` | `nil` (unbounded) | Destroys the sandbox past this much total output |
 | `:volumes` | `[]` | Mounts — see [Mounting volumes](#mounting-volumes) |
 | `:max_inflight_bytes` | 4 MiB | Reader backpressure watermark |
+| `:timeout` | 30s | HTTP receive timeout |
+| `:write_timeout` | 10s | How long a prompt write waits for its exec to exit; past it the write is `{:error, {:docker, :write_indeterminate}}` |
 | `:proxy_url`, `:session_token` | unset | Egress proxy — see [SECURITY.md](SECURITY.md#egress-proxy-contract) |
 
 Hardening:
@@ -1183,6 +1188,7 @@ Hardening:
 | `:pids_limit` | `512` | On by default — `:memory`/`:cpus` do **not** bound PIDs |
 | `:user` | image default | Opt-in, e.g. `"1000:1000"`; recommended |
 | `:readonly_rootfs` | `false` | Opt-in; `:tmpfs` keeps the fifo and tee writable |
+| `:tmpfs` | `/tmp`, `/var/run`, `/var/log` (`noexec,nosuid`) | Mounts used when `:readonly_rootfs` is on |
 
 The three capability settings default on because the sandbox runs untrusted
 model-driven code and none of them breaks an ordinary CLI. `:user` and
@@ -1202,7 +1208,7 @@ outbound access and make an egress proxy advisory rather than enforcing.
 Requires the optional `:kubereq` dependency:
 
 ```elixir
-{:kubereq, "~> 0.4.4"}
+{:kubereq, "~> 0.4.5"}
 ```
 
 One Pod per session, driven over the API server. Session-facing behaviour is
@@ -1240,6 +1246,8 @@ CrowdControl.start_session(
 | `:timeout` | 30s | HTTP receive timeout |
 | `:exec_timeout` | 15s | Wall-clock bound on every short exec |
 | `:provision_timeout` | 120s | Wall-clock bound on reaching `Running` |
+| `:orphan_margin_ms` | 60s | Added to `:provision_timeout` before the orphan sweep counts a session's objects as abandoned; mainly for tests |
+| `:destroy_margin_ms` | 10s | How long past a drained Pod's grace `destroy/1` waits to see it gone; mainly for tests |
 | `:pod_poll_ms` | 60s | Reader's idle Pod-liveness poll |
 | `:max_inflight_bytes` | 4 MiB | Reader backpressure watermark |
 | `:proxy_url`, `:session_token` | unset | Egress proxy — see [SECURITY.md](SECURITY.md#egress-proxy-contract) |
@@ -1702,7 +1710,7 @@ sidecar and refused on the sandbox. Services address each other by name.
 Requires the optional `:gcp_compute` dependency:
 
 ```elixir
-{:gcp_compute, "~> 0.2"}
+{:gcp_compute, "~> 0.3"}
 ```
 
 ```elixir
@@ -1725,11 +1733,15 @@ spot VM per sandbox, end to end. It is **billable** and guarded by an explicit
 | `:sandboxd_url` | — | **Required.** Agent tarball, published under the `sandboxd-v*` release channel: `https://github.com/nyo16/CrowdControl/releases/download/sandboxd-v0.2.0/sandboxd-linux-amd64.tar.gz`. Any URL the VM can reach over plain HTTPS works — a GCS object or your own mirror is fine |
 | `:sandboxd_sha256` | — | **Required and never skipped.** The VM fetches the tarball with no credential, so the checksum is the only thing that makes an untrusted source safe. A `.sha256` sidecar ships with every release |
 | `:bootstrap_script` | unset | Shell run as root before the agent installs |
+| `:machine_type`, `:source_image`, `:disk_size_gb`, `:network`, `:subnetwork`, `:tags`, `:service_account`, `:scopes` | — | Instance shape, passed through to `GcpCompute.Instance.spec/1` |
+| `:metadata` | `%{}` | Extra instance metadata; the provider's own keys are merged over it |
 | `:spot` | `true` | |
 | `:external_ip` | `true` | The agent stays on loopback regardless — see below |
 | `:max_run_duration` | `ready_timeout + session timeout + 5 min` | Server-side orphan backstop |
 | `:ready_timeout` | `180_000` | Operation DONE → healthy agent. Measured requirement is **31s** with no bootstrap script (8.9s insert, 0s to RUNNING, 23.8s ssh, 7.3s health; 39.9s end to end on a spot `e2-small`). Attach to `[:crowd_control, :gce, :phase]` to measure your own image |
 | `:ssh_port` | `22` | |
+| `:insert_timeout`, `:delete_timeout` | `300_000` | Operation polls |
+| `:agent_port`, `:capture_path` | `8080`, `/var/log/cc/out.jsonl` | As the Docker provider |
 | `:host_key_fp` | unset | Pin the VM's host key |
 
 The agent binds the VM's **loopback** and is reached through an OTP `:ssh`
@@ -1754,7 +1766,7 @@ both the argv the CLI is launched with and the wire format it speaks:
 | `:agent` | Adapter | CLI |
 |----------|---------|-----|
 | `:claude` (default), `:claude_code` | `CrowdControl.Agent.ClaudeCode` | `claude` — `--output-format stream-json` |
-| `:open_code`, `:opencode` | `CrowdControl.Agent.ClaudeCode` | `open-code` — same wire format |
+| `:open_code`, `:opencode` | `CrowdControl.Agent.ClaudeCode` | `open-code` — same wire format; the binary is still chosen by `executable: "open-code"` |
 | `:omp` | `CrowdControl.Agent.Omp` | `omp --mode rpc` — see [Using omp](#using-omp-oh-my-pi) |
 
 Omit `:agent` and it is inferred from the `:executable` basename (`"omp"` =>
@@ -1780,15 +1792,19 @@ options — see `CrowdControl.Agent.Omp`.
 | `:fallback_model` | Model tried when `:model` is overloaded or unavailable |
 | `:json_schema` | JSON Schema (map or JSON object string) the answer must match; read it with `CrowdControl.Result.decode_structured/1` |
 | `:permission_mode` | Permission mode string |
+| `:permission_prompt_tool` | Who answers permission prompts: `"stdio"` (the host, set automatically by `:can_use_tool`) or the name of an MCP tool |
+| `:permission_prompts` | `"host"` (default) or `"none"` (deny anything that would prompt) |
 | `:max_budget_usd` | Spending ceiling |
 | `:session_id` | Session ID for new sessions |
 | `:resume` | Session ID to resume |
 | `:continue` | `true` to continue most recent session |
 | `:fork_session` | `true` to resume into a new session id (needs `:resume` or `:continue`) |
-| `:add_dir` | Additional project directory |
+| `:add_dir` | Additional project directory (a path or a list of paths) |
 | `:include_partial_messages` | `true` for streaming deltas |
 | `:no_session_persistence` | `true` to skip saving to disk |
-| `:settings` | Path to settings JSON file or inline JSON string |
+| `:settings_file` | Path to a settings JSON file |
+| `:settings_json` | Inline settings JSON (string or map) |
+| `:settings` | **Deprecated** (logs a warning); use `:settings_file` or `:settings_json`. A string starting with `{` is treated as inline JSON, anything else as a path |
 | `:setting_sources` | List of setting sources to load (`["user", "project", "local"]`) |
 | `:mcp_config` | MCP config file path(s) and/or inline `%{"mcpServers" => ...}` maps (one or a list); inline maps land in argv, so keep credentials out of them |
 | `:strict_mcp_config` | `true` to only use MCP servers from `:mcp_config` |
@@ -1806,6 +1822,9 @@ options — see `CrowdControl.Agent.Omp`.
 | `:timeout` | Turn deadline in milliseconds (default `300_000`; `nil` / `:infinity` to disable) |
 | `:idle_timeout` | Milliseconds a turn may produce no output before it is interrupted, then expired with `{:timeout, :idle_expired}` (default: off) |
 | `:max_prompt_size` | Maximum prompt size in bytes (default: `nil` / no limit) |
+| `:max_line_bytes` | Cap on a single newline-free output line (default `1_048_576`); past it the session stops with `{:error, :line_too_large}` |
+| `:max_stream_bytes` | Cap on a session's total output (default: `nil` / no limit); past it the sandbox is destroyed with `{:error, :stream_too_large}` |
+| `:max_messages` | Messages kept for `get_messages/1` (default `10_000`) |
 
 ## API Reference
 
@@ -1866,7 +1885,7 @@ the same shape for every agent adapter:
 | `{:system_init, map}` | CLI initialized, contains `session_id`, `tools`, `model` |
 | `{:assistant, map}` | Assistant response with `content` blocks |
 | `{:user, map}` | Tool execution results |
-| `{:result, subtype, map}` | Turn complete. Subtype: `"success"`, `"error_max_turns"`, `"error_max_budget_usd"`, `"error_max_structured_output_retries"` (Claude Code), `"error_prompt_failed"` (omp). `map["turn"]` is the 1-based turn the result answers (Claude Code echoes each prompt's uuid, so a late result keeps its own turn); `map["turns"]` lists every prompt a result answered when Claude Code coalesced queued prompts; omp adds `map["local_only"]` for slash commands answered without a model call |
+| `{:result, subtype, map}` | Turn complete. Subtype: `"success"`, `"error_max_turns"`, `"error_max_budget_usd"`, `"error_max_structured_output_retries"`, `"error_during_execution"` (Claude Code), `"error_prompt_failed"` (omp). `map["turn"]` is the 1-based turn the result answers (Claude Code echoes each prompt's uuid, so a late result keeps its own turn); `map["turns"]` lists every prompt a result answered when Claude Code coalesced queued prompts; omp adds `map["local_only"]` for slash commands answered without a model call |
 | `{:stream_event, map}` | Partial message delta (Claude Code: requires `:include_partial_messages`; omp: always) |
 | `{:rate_limit, map}` | Claude Code's `rate_limit_event`; `CrowdControl.RateLimit.from_event/1` types it |
 | `{:timeout, :session_expired}` | The turn deadline (`:timeout`) passed |
@@ -1875,6 +1894,9 @@ the same shape for every agent adapter:
 | `{:control_request, id, subtype, request}` | A control callback deferred; answer with `respond/3` (re-sent on every `subscribe/1`) |
 | `{:control_cancelled, id}` | The CLI withdrew a pending control request |
 | `{:error, {:cli_version, have, need}}` | Claude Code is older than `CrowdControl.CLI.min_version/0`; the session stops |
+| `{:error, :line_too_large}` / `{:error, :stream_too_large}` | An output line passed `:max_line_bytes`, or total output passed `:max_stream_bytes`; the session stops |
+| `{:error, {:write_failed, reason}}` | A prompt or control answer could not be written to the CLI |
+| `{:unknown, map}` | A frame the adapter does not recognise, passed through as decoded |
 
 ## Architecture
 
@@ -2056,8 +2078,8 @@ graph TD
     SUP -->|supervises| S3[Session 3]
 
     S2 -->|crash| X["Session 2 crashes"]
-    X -->|restart| S2R[Session 2<br/>restarted]
-    SUP -->|supervises| S2R
+    X -->|local| END["Session ends; no prompt replay"]
+    X -->|remote, recorded and still live| R["Configured reaper reattaches"]
 
     S1 -.->|unaffected| S1
     S3 -.->|unaffected| S3
@@ -2065,7 +2087,7 @@ graph TD
     NR[NetRunner Shepherd] -->|zero zombies| Z["OS process cleanup<br/>guaranteed even on<br/>BEAM crash"]
 
     style X fill:#ff6b6b,color:#fff
-    style S2R fill:#51cf66,color:#fff
+    style R fill:#51cf66,color:#fff
     style Z fill:#ffd43b,color:#333
 ```
 
@@ -2073,7 +2095,9 @@ graph TD
 
 ### API key protection
 
-Per-session API keys (passed via `:api_key` or `:env`) are written to a temporary file with `0600` permissions, sourced by the shell, and deleted before the CLI process starts. Keys never appear in process arguments or `ps` output.
+Per-session API keys are passed in the CLI's environment, not its process arguments.
+This prevents disclosure through ordinary command listings; it does not hide the
+environment from a privileged host observer. See [Authentication](#authentication).
 
 ### Session limits
 
@@ -2113,11 +2137,11 @@ See the [Docker](#docker) section for container hardening details (non-root user
 
 ## Requirements
 
-- Elixir >= 1.18
-- Erlang/OTP >= 27
+- Elixir >= 1.19
+- Erlang/OTP 28 or newer (CI tests Elixir 1.19 / OTP 28 and Elixir 1.20.2 / OTP 29.0.3)
 - C compiler (gcc or clang) for net_runner NIF
 - At least one agent CLI: `claude` ([install](https://docs.anthropic.com/en/docs/claude-code)), `open-code`, or `omp` ([omp.sh](https://omp.sh/))
-- `ANTHROPIC_API_KEY` environment variable set
+- A credential for the agent, e.g. `ANTHROPIC_API_KEY` — see [Authentication](#authentication)
 
 ## License
 

@@ -6,8 +6,8 @@ Only the latest released minor version receives security fixes.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.1.x   | :white_check_mark: |
-| < 0.1   | :x:                |
+| 0.5.x   | :white_check_mark: |
+| < 0.5   | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -30,7 +30,7 @@ In scope:
 
 - Shell / argument / environment injection through `CrowdControl.CLI` or a
   `CrowdControl.Agent` adapter (e.g. `CrowdControl.Agent.Omp`)
-  and `CrowdControl.Session` (env file generation, `sanitize_path!/1`,
+  and `CrowdControl.Backend.Local` (environment handoff, `sanitize_path!/1`,
   `validate_env!/1`, `CrowdControl.Backend.Shell.escape/1`).
 - Sandbox escape or credential disclosure through
   `CrowdControl.Backend.Docker` (container config, exec command
@@ -55,9 +55,8 @@ Out of scope:
 ## Hardening Notes
 
 See [`README.md`](README.md) and [`CHANGELOG.md`](CHANGELOG.md) for the
-current set of hardening measures (API-key env file with `0600`
-permissions in a per-session `0700` subdir, non-root Docker user, dropped
-Linux capabilities, read-only root filesystem with tmpfs).
+current hardening measures, including credential transport outside argv,
+non-root Docker users, dropped Linux capabilities and read-only root filesystems.
 
 ## Local subprocess environment
 
@@ -196,8 +195,8 @@ the Docker exec API's `Env` array. They are deliberately not interpolated
 into the `sh -c` command string as `export KEY=...`, which would place every
 secret in the shell's argv — readable by `ps` *inside* the container, where
 model-driven code runs, and retrievable afterwards from
-`GET /exec/{id}/json`. This is the remote counterpart of the local env-file
-indirection. `test/crowd_control/backend/docker_test.exs` greps the
+`GET /exec/{id}/json`. As with a local launch, no credential is needed in
+the command string. `test/crowd_control/backend/docker_test.exs` greps the
 container's own `ps` output to enforce it.
 
 **Prompts cross an `sh -c` boundary.** `send_prompt/2` content is written to

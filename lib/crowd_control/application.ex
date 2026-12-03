@@ -22,6 +22,7 @@ defmodule CrowdControl.Application do
       # here rather than inside the session: one may block on a human, and the
       # session must keep reading the CLI's output meanwhile.
       {Task.Supervisor, name: CrowdControl.CallbackSupervisor},
+      {Registry, keys: :unique, name: CrowdControl.SessionRegistry},
       {DynamicSupervisor,
        name: CrowdControl.SessionSupervisor, strategy: :one_for_one, max_children: max_sessions},
       CrowdControl.Reaper

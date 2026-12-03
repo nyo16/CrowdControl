@@ -80,8 +80,7 @@ defmodule CrowdControl.Backend.Kubernetes do
   (websocket channel 0) at `umask 077`, and the launch command sources *and
   unlinks* it before the CLI starts. The bytes never enter argv, never enter the
   API object, and the file is gone by the time the sandbox can read anything.
-  This is the same env-file indirection `CrowdControl.Backend.Local` uses, with
-  the same `CrowdControl.Backend.Shell.escape/1` oracle.
+  Values are quoted with `CrowdControl.Backend.Shell.escape/1`.
 
   That is the CLI's env, which a session supplies per `exec/4`. A sidecar
   service's `env` is fixed at provision and read by a container this backend
@@ -1341,9 +1340,7 @@ defmodule CrowdControl.Backend.Kubernetes do
     "setsid sh -c #{Shell.escape(pipeline)} </dev/null >/dev/null 2>&1 &"
   end
 
-  # The C1 secret channel. Rendered with the same escaper and the same shape as
-  # Backend.Local's env file -- one implementation, not two -- and shipped over
-  # the exec websocket's stdin channel so the bytes never touch argv or the Pod
+  # The exec websocket's stdin keeps the bytes out of argv and the Pod
   # object. `umask 077` means the file is 0600 from the instant it exists.
   defp write_env_file(handle, env) do
     payload =

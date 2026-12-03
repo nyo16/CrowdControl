@@ -2,12 +2,9 @@ defmodule CrowdControl.Backend.Shell do
   @moduledoc """
   Shell quoting shared by every backend that crosses an `sh -c` boundary.
 
-  This exists as one module, used by every backend, on purpose. `Backend.Local`
-  interpolates env values into a sourced env file; `Backend.Docker` interpolates
-  prompts into a `printf ... >> fifo` exec. Both carry attacker-influenced input
-  across the same boundary, and a second, subtly different escaper is precisely
-  how one of them ends up wrong. `test/crowd_control/security_test.exs` is the
-  oracle for this function.
+  For example, `Backend.Docker` writes prompts into a FIFO through a shell
+  command. All backends constructing shell commands share this escaper so
+  quoting does not vary by transport.
   """
 
   @doc """

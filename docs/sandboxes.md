@@ -24,7 +24,8 @@ put stdin.
 So both directions go through the filesystem instead:
 
 - **In:** a named pipe. `mkfifo -m 600` at provision time; every prompt is a short-lived exec that
-  appends to it with `printf %s`.
+  appends to it — `printf %s <escaped>` under Docker, `head -c <n>` fed over the exec stdin channel
+  under Kubernetes.
 - **Out:** the CLI's stdout is piped through `tee` to an append-only file. Reading is
   `tail -c +N -f` over that file. Under Docker that read comes back as a plain HTTP 200 with
   `Content-Type: application/vnd.docker.raw-stream` — something `Req` streams happily. No `101
@@ -73,10 +74,12 @@ graph TD
     style STATUS fill:#cc5de8,color:#fff
 ```
 
-The Kubernetes topology is the same picture with three substitutions: an `initContainer` runs the
+The Kubernetes topology is the same picture with four substitutions: an `initContainer` runs the
 `mkfifo`, the launch exec detaches with `setsid … </dev/null >/dev/null 2>&1 &` instead of Docker's
-`Detach: true`, and reads ride a `Kubereq.PodExec` websocket instead of a raw-stream HTTP body.
-Session-facing semantics are indistinguishable.
+`Detach: true`, writes are `head -c <n> >> <fifo>` fed over the exec stdin channel instead of a
+`printf` in argv (so Docker's 120 KiB frame limit, `{:error, :frame_too_large}`, does not apply),
+and reads ride a `Kubereq.PodExec` websocket instead of a raw-stream HTTP body.
+Session-facing semantics are otherwise indistinguishable.
 
 ## Three shell details that are load-bearing
 
@@ -350,8 +353,9 @@ the same shape — never infer "gone" from "did not answer":
   justifies EOF; `:unknown` means ask again. Collapsing `{:error, _}` to `false` meant one 429, 500 or
   DNS blip ended a live session and orphaned a billed Pod — while `await_exit/2` already failed *open*
   on the same error, so the boolean was the inconsistent one.
-- Liveness answers are memoized for 1 s, which collapses a reconnect burst — the first four backoffs
-  total 700 ms, so one blip asks the API server once instead of five times. Steady-state volume is
+- Liveness answers are memoized for 1 s, which collapses a reconnect burst — the first three backoffs
+  total at most 700 ms (100 + 200 + 400), so one blip asks the API server once instead of once per
+  attempt. Steady-state volume is
   unchanged and is one `GET /pods/{name}` per session per `:pod_poll_ms` (60 s by default), roughly
   `sessions / 60` requests per second: about 5 QPS at 300 concurrent sessions. If that ever becomes
   the constraint, the answer is a watch, not a cache.
@@ -535,8 +539,9 @@ so its only way out is `CrowdControl.Preset.EgressProxy`, which the sandbox cann
 `CrowdControl.Preset.browser_stack/1` wires the two for either substrate. On Kubernetes both are
 `placement: :separate`, peers resolve through `hostAliases`, and `:app_ports` lets the browser
 open a dev server in the sandbox as `sandbox:<port>`. Chromium needs a 1 GiB `/dev/shm` and an
-init, which the preset declares as resource overrides — no weakening. The service must be named
-`browser` with the example image, whose MCP server allows only `Host: browser:8931`.
+init, which the preset declares as resource overrides — no weakening. The example image's MCP
+server allows only the `Host` the preset passes it in `MCP_ALLOWED_HOSTS`, `<name>:8931`
+(`browser:8931` by default), so the sandbox must reach it under the service's own name.
 
 ## Where to go next
 

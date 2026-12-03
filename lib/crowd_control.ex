@@ -136,6 +136,7 @@ defmodule CrowdControl do
     if errors == [] do
       {:ok, Enum.map(results, fn {:ok, pid} -> pid end)}
     else
+      stop_all(for {:ok, pid} <- results, do: pid)
       {:error, errors}
     end
   end
