@@ -68,14 +68,18 @@ defmodule CrowdControl.Backend.Local do
 
     # The caller owns the linked NetRunner process throughout the handoff.
     with {:ok, proc} <- NetRunner.Process.start_link(cmd, argv) do
-      case Backend.safe(fn -> handoff(proc, bootstrap) end, {:error, :env_handoff_failed}) do
-        :ok ->
-          {:ok, %{handle | proc: proc}}
+      finish_exec(handle, proc, bootstrap)
+    end
+  end
 
-        {:error, _} = error ->
-          shutdown_process(proc)
-          error
-      end
+  defp finish_exec(handle, proc, bootstrap) do
+    case Backend.safe(fn -> handoff(proc, bootstrap) end, {:error, :env_handoff_failed}) do
+      :ok ->
+        {:ok, %{handle | proc: proc}}
+
+      {:error, _} = error ->
+        shutdown_process(proc)
+        error
     end
   end
 
@@ -116,6 +120,11 @@ defmodule CrowdControl.Backend.Local do
     case Backend.safe(fn -> NetRunner.Process.read(proc) end, :eof) do
       {:ok, data} ->
         GenServer.cast(session_pid, {:stdout_data, data})
+        reader_loop(proc, session_pid)
+
+      # NetRunner wakes a parked read with :process_exited if the shepherd's
+      # exit arrives before pipe readiness. The pipe can still hold the result.
+      {:error, :process_exited} ->
         reader_loop(proc, session_pid)
 
       :eof ->

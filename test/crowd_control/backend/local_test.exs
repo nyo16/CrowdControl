@@ -83,9 +83,9 @@ defmodule CrowdControl.Backend.LocalTest do
           "--erl",
           "+S 2:2",
           "-pa",
-          :code.lib_dir(:crowd_control, :ebin),
+          Application.app_dir(:crowd_control, "ebin"),
           "-pa",
-          :code.lib_dir(:net_runner, :ebin),
+          Application.app_dir(:net_runner, "ebin"),
           script,
           @phase
         ]
@@ -146,6 +146,19 @@ defmodule CrowdControl.Backend.LocalTest do
   end
 
   describe "reader contract" do
+    test "drains the last stdout bytes when exit notification wins the race with a parked read" do
+      test = self()
+      {:ok, _reader} = Local.start_reader(%Local{proc: test}, test, Backend.new_cursor())
+
+      for reply <- [{:error, :process_exited}, {:ok, "final result\n"}, :eof] do
+        assert_receive {:"$gen_call", from, {:read, :stdout, _}}
+        GenServer.reply(from, reply)
+      end
+
+      assert_receive {:"$gen_cast", {:stdout_data, "final result\n"}}
+      assert_receive {:"$gen_cast", :eof}
+    end
+
     test "start_reader/3 links to the caller and casts stdout then :eof" do
       handle = exec_fake_cli([])
 
