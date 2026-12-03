@@ -19,10 +19,8 @@ defmodule Sandboxd.Exec do
 
   `ps` works inside the sandbox, and the code running there is model-driven and
   untrusted, so `export KEY=secret` in a command string hands it every
-  credential. `NetRunner` has no `:env` option — which is why
-  `CrowdControl.Backend.Local` uses an env-file indirection — so the same
-  mechanism is used here: a `0600` file inside a `0700` directory, sourced and
-  `rm`'d by a wrapper shell before the CLI is `exec`'d.
+  credential. The sandbox agent instead uses a `0600` file inside a `0700`
+  directory, sourced and unlinked by a wrapper shell before it execs the CLI.
 
   The wrapper passes the executable and its arguments through `"$@"`:
 

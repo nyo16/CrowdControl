@@ -9,7 +9,7 @@
 # you can act on. `examples/kubernetes_task.exs` is the simpler sibling: same
 # prompt, unbounded fan-out, no report.
 #
-# Needs a reachable cluster and the optional `{:kubereq, "~> 0.4.4"}`. It needs
+# Needs a reachable cluster and the optional `{:kubereq, "~> 0.4.5"}`. It needs
 # no API key and no custom image -- see the agent below.
 #
 # Three properties this example is built to *demonstrate* rather than claim:

@@ -509,9 +509,7 @@ defmodule CrowdControl.CLI do
 
   Validates every key against `~r/\\A[A-Za-z_][A-Za-z0-9_]*\\z/` and ensures
   values are binaries with no C0 control characters (`[\\x00-\\x1f]`),
-  raising `ArgumentError` on violation to prevent shell injection through the
-  env-file mechanism. (DEL `\\x7f` and Unicode separators are left to
-  `shell_escape/1`, which renders every surviving byte inert.)
+  raising `ArgumentError` on violation before passing the environment to the backend.
   """
   @spec build_env(opts()) :: %{optional(String.t()) => String.t()}
   def build_env(opts) do

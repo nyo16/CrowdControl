@@ -131,13 +131,8 @@ defmodule CrowdControl.Backend.Docker do
   array. They are deliberately **not** interpolated into the `sh -c` command
   string as `export KEY=...`, which would place every secret in the shell's
   argv — readable by `ps` *inside* the container (where untrusted model-driven
-  code runs) and retrievable afterwards from `GET /exec/{id}/json`. This is the
-  remote equivalent of `Backend.Local`'s env-file indirection, and
+  code runs) and retrievable afterwards from `GET /exec/{id}/json`.
   `docker_test.exs` greps the container's own `ps` output to keep it honest.
-
-  `Backend.Local`'s env-file mechanism is never used here: the exec API's
-  `Env` array already solves the same problem without writing a file into the
-  sandbox.
   """
 
   @behaviour CrowdControl.Backend
@@ -399,9 +394,7 @@ defmodule CrowdControl.Backend.Docker do
   # into the command string would put every secret into the `sh` process's argv,
   # visible to `ps` inside the container and readable back out of
   # `GET /exec/{id}/json`. The exec API takes a first-class `Env` array instead
-  # (see create_exec/3), which is the remote equivalent of Backend.Local's
-  # env-file indirection. docker_test.exs greps the container's `ps` output to
-  # keep this honest.
+  # (see create_exec/3). docker_test.exs greps the container's `ps` output.
   #
   # The status relay is the same shape as `Backend.Kubernetes`, and for the same
   # reason: this exec is detached, so the container's PID 1 is the only thing that

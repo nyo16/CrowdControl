@@ -39,11 +39,7 @@ defmodule CrowdControl.ApplicationTest do
     DynamicSupervisor.stop(sup)
   end
 
-  test "a transient session that exits normally frees its max_children slot" do
-    # Session moved from restart: :temporary to :transient so a crashed session
-    # can be restarted and its surviving remote sandbox reattached. The risk
-    # that introduces is a transient child respawning forever and permanently
-    # occupying a slot. Normal exits must NOT be restarted.
+  test "a session that exits normally frees its max_children slot" do
     {:ok, sup} = DynamicSupervisor.start_link(strategy: :one_for_one, max_children: 1)
 
     {:ok, pid} =
@@ -67,10 +63,6 @@ defmodule CrowdControl.ApplicationTest do
 
     TestHelpers.stop_session(pid2)
     DynamicSupervisor.stop(sup)
-  end
-
-  test "Session declares restart: :transient" do
-    assert %{restart: :transient} = Session.child_spec([])
   end
 
   test "the reaper is supervised and starts after the store and session supervisor" do

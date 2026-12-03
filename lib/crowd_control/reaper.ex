@@ -2,11 +2,9 @@ defmodule CrowdControl.Reaper do
   @moduledoc """
   Reconciles live sandboxes against stored session records.
 
-  `Session.terminate/2` is best-effort and never runs on `SIGKILL`, a VM crash,
-  or a hard container stop. For a local subprocess that does not matter much —
-  the OS reaps it. For a *billed* remote sandbox it matters a great deal: the
-  container keeps running and keeps costing money with nothing left to stop it.
-  The reaper is the only real guarantee.
+  A session crash never starts another CLI. If a remote sandbox survives,
+  it can keep running and incurring charges. Configure its backend here to
+  recover recorded sessions and collect orphans.
 
   ## Reconciliation
 
@@ -14,9 +12,9 @@ defmodule CrowdControl.Reaper do
 
   | live? | stored? | action |
   |---|---|---|
-  | yes | yes | start a `CrowdControl.Session` in reattach mode |
-  | yes | no  | **orphan** — `destroy/1` it |
-  | no  | yes | stale record — `Store.delete/1` |
+  | yes | yes | reattach unless a session on this node already owns the key |
+  | yes | no  | **orphan** — `destroy/1` it unless the key is held locally or within grace |
+  | no  | yes | stale record — unless the key is held locally, attempt destroy, then delete the record |
 
   Runs once at boot and then every `:sweep_interval` (default 5 minutes).
 
@@ -32,10 +30,9 @@ defmodule CrowdControl.Reaper do
 
   Every sandbox carries its owner (`CrowdControl.Store.owner_id/0`, default
   `to_string(node())`), `list_live/1` filters on it, and the reaper only ever
-  destroys sandboxes matching its own owner. Two nodes with independent stores
-  therefore cannot reap each other's work. Callers sharing one backend across
-  nodes with a *shared* store (Ecto, Redis) should set a single shared
-  `:owner_id` — the owner stamp is the coordination primitive either way.
+  destroys sandboxes matching its own owner. Use distinct owners on independent
+  nodes. The live attachment registry is node-local: nodes sharing a store
+  and an owner need external coordination so only one reconciles that owner.
 
   `CrowdControl.Backend.Docker` stamps it as a `crowd_control.owner` label.
   `CrowdControl.Backend.Kubernetes` cannot: `nonode@nohost` is not a legal
@@ -195,9 +192,10 @@ defmodule CrowdControl.Reaper do
     live_by_key = Map.new(live, &{session_key(&1), &1})
     stored_keys = MapSet.new(records, & &1.key)
 
-    reattached = reattach_all(state, records, live_by_key)
+    unattached = Enum.reject(records, &Session.attached?(&1.key))
+    reattached = reattach_all(state, unattached, live_by_key)
     destroyed = destroy_orphans(state, module, live_by_key, stored_keys, owner)
-    pruned = prune_stale(module, records, live_by_key)
+    pruned = prune_stale(module, unattached, live_by_key)
 
     %{reattached: reattached, destroyed: destroyed, pruned: pruned, skipped: 0}
   end
@@ -237,14 +235,20 @@ defmodule CrowdControl.Reaper do
     records
     |> Enum.filter(&Map.has_key?(live_by_key, &1.key))
     |> Enum.count(fn record ->
-      # Re-point the record at the handle the daemon just reported, which is
-      # authoritative; the stored one may predate a restart.
-      record = %{record | handle: Map.fetch!(live_by_key, record.key)}
+      # Discovery supplies the current handle; the child reads the cursor from
+      # the store after it has claimed the key. Its start cannot provision.
+      recovery = {:recover, record.key, Map.fetch!(live_by_key, record.key)}
 
-      case start_session(state, record) do
+      case DynamicSupervisor.start_child(state.supervisor, {Session, recovery}) do
         {:ok, _pid} ->
           Logger.info("Reaper: reattached session #{record.key}")
           true
+
+        {:error, {:already_started, _pid}} ->
+          false
+
+        :ignore ->
+          false
 
         {:error, reason} ->
           Logger.warning("Reaper: failed to reattach #{record.key}: #{inspect(reason)}")
@@ -253,19 +257,12 @@ defmodule CrowdControl.Reaper do
     end)
   end
 
-  defp start_session(state, record) do
-    DynamicSupervisor.start_child(state.supervisor, %{
-      id: {Session, record.key},
-      start: {Session, :start_reattached, [record]},
-      restart: :transient
-    })
-  end
-
   # live + not stored -> orphan
   defp destroy_orphans(state, module, live_by_key, stored_keys, owner) do
     live_by_key
     |> Enum.filter(fn {key, handle} ->
-      not MapSet.member?(stored_keys, key) and owned_by?(handle, owner, key)
+      not MapSet.member?(stored_keys, key) and not Session.attached?(key) and
+        owned_by?(handle, owner, key)
     end)
     |> Enum.count(fn {key, handle} ->
       if within_grace?(module, handle, state.grace_ms) do

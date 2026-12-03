@@ -40,8 +40,7 @@ defmodule CrowdControl.Agent.Omp do
 
   ## Credentials
 
-  Everything below travels through the session's validated environment — a
-  `0600` env file locally, the exec `Env` array remotely. Never argv, never `ps`.
+  Everything below travels through the session's validated environment, not in argv.
 
   | You have | Pass | Sets |
   | --- | --- | --- |
@@ -144,8 +143,7 @@ defmodule CrowdControl.Agent.Omp do
     * `:api` - default `"openai-completions"`; use `"openai-responses"` for a
       server exposing `/v1/responses`, or `"anthropic-messages"`
     * `:api_key` - provider credential. **Never written to `models.yml`**: it is
-      passed through the same validated environment channel as `:api_key`
-      (a `0600` env file locally, the exec `Env` array remotely), and the config
+      passed through the session's validated environment, and the config
       references it by variable name. Omit it for an unauthenticated server,
       which renders `auth: none`.
     * `:api_key_env` - name of that variable, default `"OMP_CUSTOM_PROVIDER_KEY"`
@@ -291,7 +289,7 @@ defmodule CrowdControl.Agent.Omp do
     # Merged *under* an explicit :env so a caller can always override, and
     # merged before CLI.build_env/1 so the provider key and the agent dir go
     # through the same key/value validation as everything else -- and out to
-    # the subprocess through the same 0600 env file, never through argv.
+    # the subprocess through its environment, never through argv.
     extra = provider_env!(opts)
     opts = Keyword.update(opts, :env, extra, &Map.merge(extra, &1))
 
@@ -692,8 +690,7 @@ defmodule CrowdControl.Agent.Omp do
 
   # The key itself never lands in the file: omp resolves `apiKey` as an
   # environment-variable name first and a literal only as a fallback, so naming
-  # the variable keeps the secret in the 0600 env file where the rest of the
-  # credentials already live.
+  # the variable keeps the secret out of the config.
   defp put_provider_auth(provider, spec) do
     case spec[:api_key] do
       nil -> Map.put(provider, "auth", "none")

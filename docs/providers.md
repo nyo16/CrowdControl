@@ -437,7 +437,9 @@ the sandbox would fail in a way that looked like a model bug:
 With no `:proxy_service`, `:api_key` is placed in the sandbox's own environment
 unchanged and no `ANTHROPIC_BASE_URL` is set. That is the honest no-proxy posture —
 the sandbox holds a real provider credential — and it is what makes the removal
-above observable rather than notional.
+above observable rather than notional. A caller-supplied `:session_token` must
+start with `ccst_`, the prefix the log shipper redacts, or `acquire/1` refuses
+with `{:error, {:compose, {:bad_session_token, :prefix}}}`.
 
 ### Posture is never inferred
 
@@ -543,11 +545,13 @@ network with no route. `GET /version` is asked once per `:docker_host` (cached i
 
 A stack is N resources, and discovering an invalid service spec after four of them
 exist means rolling back four resources to report a typo. So `acquire/1` runs every
-gate first — session key, project name, network spec, volume and network
-declarations, service specs (through `CrowdControl.Service`, the shape Kubernetes
-shares), mount targets, network memberships, `:files` destinations, `:ready`
-specs, proxy wiring, and the Docker version floor — and only then creates the
-networks, the volumes, and the containers in dependency order.
+gate first — session token, session key, project name, network spec, volume and
+network declarations, the agent port, service specs (through `CrowdControl.Service`,
+the shape Kubernetes shares), mount targets, network memberships, `:files`
+destinations, the capture mount, `:ready` specs, proxy wiring, service ordering,
+and last the two read-only requests, the image inspection and the Docker version
+floor — and only then creates the networks, the volumes, and the containers in
+dependency order.
 
 **`:files`** are staged between `POST /containers/create` and `start` with
 `PUT /containers/{id}/archive`: an in-memory `:erl_tar` archive carrying each
@@ -579,7 +583,8 @@ is then polled from the client side at 250 ms intervals against
   to a broken proxy fails later, in a way that looks like the model's fault;
 * anything else — `"starting"`, or no `State.Health` yet, which the daemon
   populates a beat after `start` returns — is polled again until
-  `:health_timeout` (default `60_000`).
+  `:health_timeout` (default `60_000`), after which it is the same
+  `{:error, {:compose, {:unhealthy, name}}}`.
 
 A service with no `:ready` spec is started and not waited on.
 

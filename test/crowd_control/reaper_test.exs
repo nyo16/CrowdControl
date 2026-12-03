@@ -208,7 +208,7 @@ defmodule CrowdControl.ReaperTest do
       TestHelpers.stop_session(pid)
     end
 
-    test "a live session under a custom owner is reattached, never destroyed" do
+    test "a live session under a custom owner is left attached, never destroyed" do
       # End-to-end proof of the same bug: drive a real Session, then sweep with a
       # reaper configured for the same custom owner and assert the sandbox
       # survives.
@@ -225,12 +225,11 @@ defmodule CrowdControl.ReaperTest do
       reaper =
         start_reaper(
           backends: [{Mock, mock: ctl, owner: custom}],
-          reattach: false,
           reap_grace_ms: 0,
           supervisor: start_sup()
         )
 
-      assert %{destroyed: 0, pruned: 0} = Reaper.sweep(reaper)
+      assert %{reattached: 0, destroyed: 0, pruned: 0} = Reaper.sweep(reaper)
 
       assert Mock.destroy_count(ctl) == 0,
              "the reaper destroyed a live session's sandbox"

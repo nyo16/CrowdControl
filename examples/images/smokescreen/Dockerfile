@@ -14,7 +14,7 @@ ARG SMOKESCREEN_COMMIT=336cb34495041ce3a33b8d489a2edcbf5f300913
 
 # Bases pinned by digest (multi-arch index), so a rebuild is reproducible;
 # refresh with `docker buildx imagetools inspect <tag>`.
-FROM golang:1.26@sha256:978e0a4e3d953662577d784471db27742f543ab09eead06839a838188c73314b AS build
+FROM golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62 AS build
 
 ARG SMOKESCREEN_COMMIT
 

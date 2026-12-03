@@ -24,7 +24,7 @@ defmodule CrowdControl.Store do
 
   ## What is stored, and what deliberately is not
 
-  See `t:record/0`. The cursor halves — `:byte_offset` and `:buffer` — are the
+  See `t:t/0`. The cursor halves — `:byte_offset` and `:buffer` — are the
   point of the whole thing: `byte_offset` says where to resume reading the
   sandbox's output file, and `:buffer` carries the partial line that was
   in-flight when the session died. Reattaching seeds the buffer and reads from

@@ -19,7 +19,8 @@ defmodule Stream do
   def run(session) do
     receive do
       {:crowd_control, ^session,
-       {:stream_event, %{"event" => "content_block_delta", "delta" => %{"text" => text}}}} ->
+       {:stream_event,
+        %{"event" => %{"type" => "content_block_delta", "delta" => %{"text" => text}}}}} ->
         IO.write(text)
         run(session)
 

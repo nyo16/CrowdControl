@@ -97,8 +97,7 @@ defmodule CrowdControl.Store.DETS do
   # Session records are not secret by design -- `Session` scrubs credentials
   # before persisting -- but they still carry session ids, prompt-adjacent
   # buffered output, and sandbox handles. On a shared host the default location
-  # is a world-readable temp dir, so lock the file down to its owner. This
-  # mirrors the 0600-file-in-a-0700-dir treatment the local env file gets.
+  # is a world-readable temp dir, so lock the file down to its owner.
   #
   # sobelow_skip ["Traversal.FileModule"]
   defp restrict_permissions(path) do

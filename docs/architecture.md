@@ -236,7 +236,7 @@ sequenceDiagram
     S->>Sub: {:crowd_control, session_pid, {:exit, status}}
 ```
 
-Four details in that flow are load-bearing.
+Five details in that flow are load-bearing.
 
 **The cursor advances in one clause.** `byte_offset` counts every byte the reader has delivered;
 `buffer` is the partial line among them that has not been consumed yet. They are updated together in
@@ -264,14 +264,15 @@ right turn, and `Session.rewind_files/3` can name any turn's prompt to the CLI.
 both keep reading stdin after emitting a result, so `send_prompt/2` on a `:completed` session moves it
 back to `:running`. Only `exited: true`, set on `:eof`, is really terminal.
 
-**Destroy happens before the `{:exit, _}` broadcast**, so a subscriber that receives it is entitled to
-assume the sandbox and its env file are already gone.
+**Backend teardown runs before the `{:exit, _}` broadcast.** A remote teardown
+failure still needs reconciliation; an exit notification isn't a provider inventory.
 
 ## The control protocol
 
 An agent with the `:control` capability (today only `CrowdControl.Agent.ClaudeCode`) speaks the
 stream-json control protocol alongside its messages. The session switches it on when any of
-`:can_use_tool`, `:hooks`, `:sdk_mcp_servers` or `:on_control_request` is set; omp has no such
+`:can_use_tool`, `:hooks` or `:sdk_mcp_servers` is set (`:on_control_request` only adds a handler for
+the remaining request subtypes; it does not switch the protocol on by itself); omp has no such
 channel and its control APIs return `{:error, :unsupported}`.
 
 **Frames handled.** `control_request` from the CLI (`can_use_tool`, `hook_callback`, `mcp_message`,
@@ -346,24 +347,28 @@ assumes.
 
 CrowdControl.Application's start/2 installs `CrowdControl.LogRedactor` before starting any child —
 a rejected exec upgrade makes kubereq's connection process crash with the whole `%Req.Request{}`,
-kubeconfig included, as its last message — then starts exactly four children under
+kubeconfig included, as its last message — then starts five children under
 `CrowdControl.Supervisor` with `strategy: :one_for_one`:
 
 | Order | Child | Why here |
 |---|---|---|
 | 1 | the configured `CrowdControl.Store` | must be up before any session can persist to it |
 | 2 | `Task.Supervisor` named `CrowdControl.CallbackSupervisor` | control callbacks run here, and must have a home before a session can dispatch one |
-| 3 | `DynamicSupervisor` named `CrowdControl.SessionSupervisor`, `max_children: max_sessions` | holds every session; `:max_sessions` defaults to 50 and `fetch_max_sessions!/0` raises on a non-positive integer |
-| 4 | `CrowdControl.Reaper` | **last**, because its boot reconciliation starts sessions under the supervisor above |
+| 3 | `CrowdControl.SessionRegistry` | grants one live session per recoverable store key **on this node** |
+| 4 | `DynamicSupervisor` named `CrowdControl.SessionSupervisor`, `max_children: max_sessions` | holds every session; `:max_sessions` defaults to 50 and `fetch_max_sessions!/0` raises on a non-positive integer |
+| 5 | `CrowdControl.Reaper` | **last**, because its boot reconciliation starts sessions under the supervisor above |
 
 `start_session/1` maps `{:error, :max_children}` to `{:error, :max_sessions_reached}`, so the
 `max_children` cap surfaces as a named condition rather than a supervisor internal.
 
-Sessions are `restart: :transient`, and the choice is the opposite of the obvious one. `:temporary` is
-right when the OS process dies with the GenServer — and exactly backwards when a *billed* remote
-sandbox outlives it. A transient child is restarted on abnormal exit, which is what gives the reaper a
-session to reattach the surviving sandbox to. Normal exits (`:normal`, `:shutdown`) are not restarted,
-so an ordinary completed session neither respawns nor holds a `max_children` slot.
+A crashed session is not permission to run its initial prompt again. A local
+session ends. For a recoverable remote session, a configured reaper can attach
+to the surviving sandbox using its record and output cursor, without starting a
+second CLI. Subscribers must follow the new PID. If the sandbox or the record
+is unavailable, do not infer that the command failed: check its external effects
+before retrying. This is **not** an exactly-once guarantee. An ordinary CLI exit
+releases the backend, not the session’s supervisor slot: call `Session.stop/1`
+when you no longer need its history.
 
 ### The reaper's reconciliation
 
@@ -379,11 +384,11 @@ graph TD
     CMP --> C2["live, not stored"]
     CMP --> C3["stored, not live"]
     C1 --> RA["Session.start_reattached/1<br/>under SessionSupervisor"]
-    C2 --> GR{"younger than reap_grace_ms?<br/>unknown age counts as young"}
-    GR -->|yes| LEAVE["leave alone"]
-    GR -->|no| OWN{"handle owner matches?"}
+    C2 --> OWN{"handle owner matches?"}
     OWN -->|no| REFUSE["refuse, warn"]
-    OWN -->|yes| DES["destroy/1 — orphan"]
+    OWN -->|yes| GR{"younger than reap_grace_ms?<br/>unknown age counts as young"}
+    GR -->|yes| LEAVE["leave alone"]
+    GR -->|no| DES["destroy/1 — orphan"]
     C3 --> PD["destroy/1 then Store.delete/1"]
 
     style SKIP fill:#ffd43b,color:#333
@@ -400,6 +405,11 @@ counts as too young to reap; and ownership is filtered daemon-side *and* re-chec
 `stored, not live` branch destroys before deleting, because "not live" does not mean "gone" — every
 `list_live/1` reports what is *reattachable* — and deleting only the record would make that leak
 permanent *and* unobservable.
+
+One more step follows a *successful* listing: a backend that exports `sweep_orphans/1` (today
+`Backend.Kubernetes`, for the service objects it creates before the sandbox Pod) is asked to remove
+objects no live sandbox claims. It fails open too — an error is logged and nothing is deleted — and
+its count is the sweep's `:swept`.
 
 Two architectural consequences are worth naming here rather than in the operational detail. First,
 the reaper starts a `Session` from a stored record rather than from caller options —
@@ -492,6 +502,13 @@ Note the asymmetry, since it is visible in the source: `CrowdControl.Provider` *
 practical consequence is that a backend cannot be warned about omitting them at compile time, which is
 what makes the two defaults above the entire contract.
 
+Two more things about the reaper's probes. The fail-open `nil` above is the *provider* fallback; a
+**backend** that exports no `age_ms/1` at all gets no grace window — `Reaper.within_grace?/3` answers
+`false` for it, so its unstored, owner-matched sandboxes are destroyed on the first sweep that sees
+them. Every shipped reattachable backend exports it. And a third function is probed the same way:
+`sweep_orphans/1`, which the reaper calls after a successful `list_live/1` only when the backend
+exports it.
+
 ### `Backend.safe/2` catches `:exit` and never rescues
 
 Every teardown-path call into a backend goes through it:
@@ -509,11 +526,11 @@ The discipline is narrow on purpose, and the module states both halves:
   `UndefinedFunctionError`, `FunctionClauseError`, a typo in a backend — and turn them into a silent
   "sandbox unavailable". Those must surface.
 
-The one place that does rescue does it explicitly and at its own call site:
+The one module that does rescue does it explicitly and at its own call sites:
 `Reaper.safe_list_live/2` wraps `Backend.safe/2` in a `rescue` that returns
-`{:error, {:exception, message}}`, which feeds the fail-open skip rather than a crash. That is a
-deliberate exception to the rule above, and it is visible where it happens rather than hidden inside
-`safe/2`.
+`{:error, {:exception, message}}`, which feeds the fail-open skip rather than a crash, and
+`Reaper.safe_sweep/2` does the same around `sweep_orphans/1`. That is a deliberate exception to the
+rule above, and it is visible where it happens rather than hidden inside `safe/2`.
 
 ## Choosing a backend
 

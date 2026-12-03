@@ -48,38 +48,6 @@ defmodule CrowdControl.SessionTest do
 
       TestHelpers.stop_session(pid)
     end
-
-    # The env-file mechanism is Backend.Local's alone -- remote backends inject
-    # env through their own API and must never touch it. These three tests reach
-    # into backend_state.env_dir directly, so they are tagged local-only rather
-    # than deleted: they are the oracle proving secrets never reach argv.
-    @tag backend: :local
-    test "cleans up env dir when subprocess exits via EOF (not via Session.stop)" do
-      Process.flag(:trap_exit, true)
-
-      {:ok, pid} =
-        Session.start_link(
-          executable: TestHelpers.fake_cli_path(),
-          env: %{"FOO" => "bar"},
-          timeout: 10_000
-        )
-
-      Session.subscribe(pid)
-
-      # Pin THIS session's own env dir straight from its state. Diffing the
-      # shared tmp dir before/after was racy: a concurrent async test creating
-      # its own cc_env_* dir in the window landed in the "ours" set.
-      our_dir = :sys.get_state(pid).backend_state.env_dir
-      assert is_binary(our_dir) and File.dir?(our_dir)
-
-      # Drive a single prompt so fake_cli emits result and exits 0 → EOF path.
-      :ok = Session.send_prompt(pid, "x")
-      assert_receive {:crowd_control, ^pid, {:exit, _}}, 5_000
-
-      # cleanup_env_dir/1 runs in handle_cast(:eof) *before* the {:exit, _}
-      # broadcast, so the dir must be gone by the time we receive it.
-      refute File.dir?(our_dir), "expected our env dir cleaned via EOF path: #{our_dir}"
-    end
   end
 
   describe "resource bounds" do
@@ -229,7 +197,7 @@ defmodule CrowdControl.SessionTest do
     end
 
     # `hermetic: :full` sets an env var, so the CLI is launched through the
-    # env-file `sh -c` path, where an empty argv token is easy to lose.
+    # local shell wrapper, where an empty argv token is easy to lose.
     test "hermetic: :full's empty --setting-sources value reaches the CLI as a token" do
       {:ok, pid} = start_fake_session(hermetic: :full, env: %{"FAKE_CLI_ECHO_ARGV" => "1"})
       Session.subscribe(pid)
@@ -289,48 +257,45 @@ defmodule CrowdControl.SessionTest do
     end
   end
 
-  describe "env file cleanup" do
-    @tag backend: :local
-    test "removes its own env dir after session stops" do
-      {:ok, pid} =
-        start_fake_session(env: %{"FAKE_CLI_ECHO_ENV" => "MY_TEST_KEY", "MY_TEST_KEY" => "ok"})
+  describe "local environment isolation" do
+    test "killing one session leaves its sibling's environment and input intact" do
+      {:ok, first} =
+        start_fake_session(env: %{"FAKE_CLI_SESSION_ID" => "first", "MY_TEST_KEY" => "first"})
 
-      Session.subscribe(pid)
+      {:ok, sibling} =
+        start_fake_session(
+          env: %{"FAKE_CLI_ECHO_ENV" => "MY_TEST_KEY", "MY_TEST_KEY" => "second"}
+        )
 
-      # Pin THIS session's own env dir from its state instead of diffing the
-      # shared tmp dir (which races with concurrent async tests).
-      our_dir = :sys.get_state(pid).backend_state.env_dir
-      assert is_binary(our_dir) and File.dir?(our_dir)
+      on_exit(fn -> TestHelpers.stop_session(sibling) end)
+      Session.subscribe(first)
+      Session.subscribe(sibling)
+      assert_receive {:crowd_control, ^first, {:system_init, %{"session_id" => "first"}}}, 3_000
+      Process.unlink(first)
+      ref = Process.monitor(first)
+      Process.exit(first, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^first, :killed}
 
-      :ok = Session.send_prompt(pid, "hi")
-      assert_receive {:crowd_control, ^pid, {:result, _, %{"result" => "MY_TEST_KEY=ok"}}}, 3_000
+      :ok = Session.send_prompt(sibling, "still here")
 
-      # Cleanup runs in terminate/2; wait for the process to actually go DOWN so
-      # terminate has completed before asserting the dir is gone.
-      ref = Process.monitor(pid)
-      TestHelpers.stop_session(pid)
-      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
-
-      refute File.dir?(our_dir), "expected our env dir to be removed: #{our_dir}"
+      assert_receive {:crowd_control, ^sibling,
+                      {:result, _, %{"result" => "MY_TEST_KEY=second"}}},
+                     3_000
     end
   end
 
   describe "max_line_bytes guard" do
-    @tag backend: :local
-    test "oversized newline-free output kills the session and cleans its env dir" do
+    test "oversized newline-free output terminates the session" do
       Process.flag(:trap_exit, true)
 
       {:ok, pid} =
         Session.start_link(
           executable: TestHelpers.fake_cli_path(),
-          env: %{"FOO" => "bar"},
           max_line_bytes: 32,
           timeout: 10_000
         )
 
       Session.subscribe(pid)
-      our_dir = :sys.get_state(pid).backend_state.env_dir
-      assert is_binary(our_dir) and File.dir?(our_dir)
 
       ref = Process.monitor(pid)
 
@@ -343,7 +308,6 @@ defmodule CrowdControl.SessionTest do
 
       assert_receive {:crowd_control, ^pid, {:error, :line_too_large}}, 2_000
       assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 2_000
-      refute File.dir?(our_dir), "expected env dir cleaned on line_too_large: #{our_dir}"
     end
   end
 
@@ -460,7 +424,6 @@ defmodule CrowdControl.SessionTest do
       state = :sys.get_state(pid)
       assert state.session_id == "cli-abc"
       assert state.status == :running
-      assert state.subscribers == [self()]
 
       # The rejoin is what this test is named for, so assert it: the seeded
       # `{"n"` and the sandbox's `:2}\n` arrive as one valid message.

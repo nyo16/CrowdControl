@@ -10,7 +10,7 @@ defmodule CrowdControl.FakeOpenAIServer do
   #
   #     {:ok, server} = FakeOpenAIServer.start_link(model: "my-model")
   #     FakeOpenAIServer.base_url(server)   # => "http://127.0.0.1:54321/v1"
-  #     FakeOpenAIServer.requests(server)   # => [{"/v1/models", auth_header}, ...]
+  #     FakeOpenAIServer.requests(server)   # => request summaries, oldest first
 
   use GenServer
 
@@ -20,8 +20,8 @@ defmodule CrowdControl.FakeOpenAIServer do
   @spec base_url(pid()) :: String.t()
   def base_url(server), do: GenServer.call(server, :base_url)
 
-  @doc "Every request seen so far, oldest first, as `{path, authorization_header}`."
-  @spec requests(pid()) :: [{String.t(), String.t() | nil}]
+  @doc "Requests in arrival order; preserves user content blocks, never the bearer token."
+  @spec requests(pid()) :: [map()]
   def requests(server), do: GenServer.call(server, :requests)
 
   @impl true
@@ -55,8 +55,8 @@ defmodule CrowdControl.FakeOpenAIServer do
   def handle_call(:requests, _from, state), do: {:reply, Enum.reverse(state.requests), state}
 
   @impl true
-  def handle_info({:request, path, auth}, state),
-    do: {:noreply, %{state | requests: [{path, auth} | state.requests]}}
+  def handle_info({:request, request}, state),
+    do: {:noreply, %{state | requests: [request | state.requests]}}
 
   @impl true
   def terminate(_reason, state) do
@@ -79,11 +79,24 @@ defmodule CrowdControl.FakeOpenAIServer do
 
   defp serve(socket, parent, opts) do
     with {:ok, {method_path, headers, body}} <- read_request(socket) do
-      [_method, path | _] = String.split(method_path, " ")
-      auth = headers["authorization"]
-      send(parent, {:request, path, auth})
+      [method, path | _] = String.split(method_path, " ")
+      payload = if body == "", do: %{}, else: JSON.decode!(body)
 
-      respond(socket, route(path, body, auth, opts))
+      users =
+        for %{"role" => "user", "content" => content} <- payload["messages"] || [], do: content
+
+      key = opts[:api_key]
+
+      request = %{
+        method: method,
+        path: path,
+        model: payload["model"],
+        users: users,
+        bearer_matches?: is_binary(key) and headers["authorization"] == "Bearer #{key}"
+      }
+
+      send(parent, {:request, request})
+      respond(socket, route(request, opts))
     end
 
     :gen_tcp.close(socket)
@@ -131,18 +144,16 @@ defmodule CrowdControl.FakeOpenAIServer do
     end)
   end
 
-  defp route(path, body, auth, opts) do
-    required = opts[:api_key]
-
+  defp route(request, opts) do
     cond do
-      required && auth != "Bearer #{required}" ->
+      opts[:api_key] && not request.bearer_matches? ->
         {401, "application/json", ~s({"error":"unauthorized"})}
 
-      String.ends_with?(path, "/models") ->
+      request.method == "GET" and request.path == "/v1/models" ->
         {200, "application/json", models_body(opts)}
 
-      String.ends_with?("#{path}", "/chat/completions") ->
-        {200, "text/event-stream", completion_stream(body, opts)}
+      request.method == "POST" and request.path == "/v1/chat/completions" ->
+        {200, "text/event-stream", completion_stream(List.last(request.users), opts)}
 
       true ->
         {404, "text/plain", "not found"}
@@ -165,14 +176,8 @@ defmodule CrowdControl.FakeOpenAIServer do
 
   # Streams the prompt back as `echo: <prompt>` in OpenAI SSE chunk shape, so
   # the assertion can tie the reply to the request that produced it.
-  defp completion_stream(body, opts) do
-    prompt =
-      case JSON.decode(body) do
-        {:ok, %{"messages" => messages}} when is_list(messages) -> last_user_text(messages)
-        _ -> ""
-      end
-
-    reply = "echo: #{prompt}"
+  defp completion_stream(content, opts) do
+    reply = "echo: #{text_of(content)}"
 
     chunks = [
       chunk(%{"role" => "assistant", "content" => ""}, nil, opts),
@@ -181,14 +186,6 @@ defmodule CrowdControl.FakeOpenAIServer do
     ]
 
     Enum.join(chunks) <> "data: [DONE]\n\n"
-  end
-
-  defp last_user_text(messages) do
-    messages
-    |> Enum.reverse()
-    |> Enum.find(%{}, &(is_map(&1) and &1["role"] == "user"))
-    |> Map.get("content")
-    |> text_of()
   end
 
   defp text_of(content) when is_binary(content), do: content

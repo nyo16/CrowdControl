@@ -20,7 +20,7 @@
 #
 # Prerequisites:
 #
-#   * `{:gcp_compute, "~> 0.2"}` in your deps. It is `optional: true` here, so
+#   * `{:gcp_compute, "~> 0.3"}` in your deps. It is `optional: true` here, so
 #     an application that wants this provider must depend on it directly. The
 #     OTP `:ssh` application is already declared by this library.
 #

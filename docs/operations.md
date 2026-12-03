@@ -15,8 +15,7 @@ posture.
 
 ## Supervision order, and why it is an order
 
-CrowdControl.Application's start/2 does five things, and four of them are
-sequenced deliberately:
+CrowdControl.Application installs its log filter before starting the children:
 
 ```elixir
 :ok = CrowdControl.LogRedactor.install()
@@ -24,6 +23,7 @@ sequenced deliberately:
 children = [
   {store, store_opts},
   {Task.Supervisor, name: CrowdControl.CallbackSupervisor},
+  {Registry, keys: :unique, name: CrowdControl.SessionRegistry},
   {DynamicSupervisor, name: CrowdControl.SessionSupervisor, strategy: :one_for_one,
    max_children: max_sessions},
   CrowdControl.Reaper
@@ -36,6 +36,8 @@ children = [
 * The store must be up before any session can persist to it.
 * Control callbacks need `CrowdControl.CallbackSupervisor` before a session can
   dispatch one.
+* The registry claims each recoverable session key before attachment. This
+  prevents a second reader on the same node; it is not a distributed lock.
 * The reaper comes **last**, because its boot reconciliation starts sessions under
   `CrowdControl.SessionSupervisor`.
 
@@ -75,7 +77,7 @@ cursor is two fields and not one: a backend consumes only `:byte_offset`, and
 before any `{:stdout_data, _}` cast is processed, since a GenServer does not touch
 its mailbox until `init/1` has returned.
 
-Four things are deliberately **not** stored:
+Five things are deliberately **not** stored:
 
 * `messages` / `message_count` — already a lossy window capped by `:max_messages`,
   and rebuildable by replaying the sandbox's output from offset 0 if a caller ever
@@ -131,7 +133,8 @@ should use ETS instead.
 
 Two operational notes:
 
-* Without `:path` it opens under `System.tmp_dir!()`, which on a shared host is
+* Without `:path` (or `config :crowd_control, :store_path`, which is read when the
+  tuple carries no `:path`) it opens under `System.tmp_dir!()`, which on a shared host is
   world-readable. The file is chmod'ed to its owner on open, and a failure to do so
   logs a warning rather than refusing to start. Records are not secret by design —
   credentials are stripped before persisting — but they still carry session ids,
@@ -164,7 +167,8 @@ local re-check compares **raw** owners exactly, so both gates stay honest.
 
 ### Nothing credential-bearing is persisted
 
-Two mechanisms, applied on the way to the store, both in `Session.persist/1`:
+Two mechanisms, applied on the way to the store — the opts once, when the session
+starts (`Session.persisted_opts/2`), the handle on every write (`Session.persist/1`):
 
 * `CrowdControl.Store.scrub_opts/1` drops every key in
   `CrowdControl.Store.secret_keys/0` — `:api_key`, `:session_token`, `:env`,
@@ -177,8 +181,8 @@ Two mechanisms, applied on the way to the store, both in `Session.persist/1`:
 * `CrowdControl.Backend.scrub/2` delegates to the backend's (and then the
   provider's) `scrub/1` for the handle. `Backend.Sandboxd` drops the endpoint
   wholesale; `Provider.Gce` rebuilds its handle from five fields;
-  `Provider.Compose` and `Backend.Kubernetes` run their handle's config through
-  `scrub_opts/1`.
+  `Backend.Docker`, `Backend.Kubernetes`, `Provider.Docker` and `Provider.Compose`
+  run their handle's config through `scrub_opts/1`.
 
 Two entries in `secret_keys/0` are there for reasons worth naming.
 `:sandboxd_secret` is normally read from application config rather than passed in
@@ -261,7 +265,15 @@ graph TD
     style PRUNE fill:#ff6b6b,color:#fff
 ```
 
-A sweep returns `%{reattached:, destroyed:, pruned:, skipped:}`.
+A sweep returns `%{reattached:, destroyed:, pruned:, skipped:, swept:}`.
+
+`:swept` counts objects *beside* the sandbox. A backend that creates objects before
+its sandbox — `Backend.Kubernetes` with `:services` — can leave them behind with no
+sandbox for `list_live/1` to report, so it exports `sweep_orphans/1`, and each sweep
+calls it after that backend's `list_live/1` succeeded (never after a failure). It
+fails open like everything else here: an error is logged as
+`Reaper: <Module> sweep_orphans failed (…); nothing was swept.` and nothing is
+deleted.
 
 ### The two directions of leak it closes
 
@@ -515,8 +527,9 @@ Four are worth singling out:
   [What to alarm on](#what-to-alarm-on).
 * `[:crowd_control, :control, :decision]` is the **only** audit trail of permission
   answers: decisions are written to the CLI's stdin and never reach the output
-  capture. `source` says who decided — `:callback`, `:respond`, `:timeout` or
-  `:cancel`.
+  capture. `source` says who decided — `:callback`, `:respond`, `:timeout`,
+  `:cancel`, `:gate` (an SDK tool call refused because no allow approved it) or
+  `:cap` (a `can_use_tool` denied at once past `:max_pending_control`).
 * `[:crowd_control, :gce, :phase]` exists because `Provider.Gce.acquire/1` is
   minutes long and was opaque. It is emitted on failure too, with `result: :error`,
   which is the case a caller most needs — "it timed out" is not actionable, "`:ssh`
@@ -525,8 +538,8 @@ Four are worth singling out:
 
 Everything else observable today is `Logger` plus `CrowdControl.Reaper.sweep/2`'s
 return value. That return value is the closest thing to a metrics surface for
-reconciliation: `%{reattached:, destroyed:, pruned:, skipped:}`, synchronous, safe to
-call on a schedule from your own instrumentation.
+reconciliation: `%{reattached:, destroyed:, pruned:, skipped:, swept:}`, synchronous,
+safe to call on a schedule from your own instrumentation.
 
 ## CLI contract check
 
@@ -588,7 +601,7 @@ is fixed — which also means those sandboxes are now nobody's to reap.
 
 ### Investigate
 
-**A reader giving up.** Three shapes, all `Logger.warning`, all ending in the
+**A reader giving up.** Four shapes, all `Logger.warning`, all ending in the
 session receiving `:eof`:
 
 * `Kubernetes reader giving up after N consecutive reconnects: …` — the
@@ -606,8 +619,8 @@ rotation fails this closed with `{:sandboxd, :unauthorized}`) and the reattach-t
 configuration `scrub/1` dropped — for `Provider.Gce`, `config :crowd_control, gce:
 [project:, zone:]`.
 
-**Teardown warnings.** All of these return `:ok` deliberately, because
-`Session.release`/`destroy` runs from several paths that must all complete, and
+**Teardown warnings.** All of these return `:ok` deliberately, because a provider's
+`release/1` and a backend's `destroy/1` run from several paths that must all complete, and
 failing loudly there turns a tidy shutdown into a crash. They are the reaper's
 inbox, not errors:
 
@@ -674,6 +687,10 @@ config :crowd_control,
 
   # Default true. Only turn it off if you install your own :logger filter.
   redact_logs: true,
+
+  # Docker Engine host for Backend.Docker and the Docker-shaped providers when no
+  # :docker_host option is passed. Default "unix:///var/run/docker.sock".
+  docker_host: "unix:///var/run/docker.sock",
 
   # Reattach-time client config for Provider.Gce, because scrub/1 drops it.
   gce: [project: "my-project", zone: "us-central1-a"],

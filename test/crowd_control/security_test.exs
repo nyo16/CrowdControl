@@ -73,8 +73,10 @@ defmodule CrowdControl.SecurityTest do
     end
   end
 
-  describe "shell escaping (observable via env-file passthrough)" do
+  describe "local environment handoff" do
     for {name, raw} <- [
+          {"empty value", ""},
+          {"leading and trailing spaces", "   padded   "},
           {"single quote", "O'Brien"},
           {"double quote", ~s(say "hi")},
           {"backticks", "value `id`"},
@@ -89,7 +91,7 @@ defmodule CrowdControl.SecurityTest do
       @raw raw
       @name name
 
-      test "env value with #{@name} round-trips intact through the env-file sourcing" do
+      test "env value with #{@name} round-trips intact" do
         marker = "MARKER_#{System.unique_integer([:positive])}"
 
         {:ok, pid} =
