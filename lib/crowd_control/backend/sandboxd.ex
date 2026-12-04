@@ -128,24 +128,18 @@ defmodule CrowdControl.Backend.Sandboxd do
 
   @impl true
   def provision(opts) do
-    with :ok <- ensure_req!() do
-      {provider, provider_opts} = Provider.resolve(opts)
-
-      case provider.acquire(provider_opts) do
-        {:ok, provider_handle, endpoint} ->
-          {:ok,
-           %__MODULE__{
-             provider: provider,
-             provider_handle: provider_handle,
-             endpoint: endpoint,
-             session_key: opts[:session_key],
-             owner: opts[:owner] || Store.owner_id(),
-             config: opts
-           }}
-
-        {:error, reason} ->
-          {:error, reason}
-      end
+    with :ok <- ensure_req!(),
+         {:ok, provider, provider_opts, owner} <- scoped_provider(opts),
+         {:ok, provider_handle, endpoint} <- provider.acquire(provider_opts) do
+      {:ok,
+       %__MODULE__{
+         provider: provider,
+         provider_handle: provider_handle,
+         endpoint: endpoint,
+         session_key: opts[:session_key],
+         owner: owner,
+         config: opts
+       }}
     end
   end
 
@@ -413,17 +407,49 @@ defmodule CrowdControl.Backend.Sandboxd do
 
   @impl true
   def list_live(opts) do
+    with {:ok, handles, _match} <- list_inventory(opts), do: {:ok, handles}
+  end
+
+  @impl true
+  def list_inventory(opts) do
+    with {:ok, provider, provider_opts, owner} <- scoped_provider(opts),
+         {:ok, handles, match} <- CrowdControl.Backend.list_inventory(provider, provider_opts) do
+      live = Enum.map(handles, &wrap_provider_handle(&1, provider, opts, owner))
+      {:ok, live, &match_provider(&1, provider, owner, match)}
+    end
+  end
+
+  defp scoped_provider(opts) do
     {provider, provider_opts} = Provider.resolve(opts)
     owner = opts[:owner] || Store.owner_id()
 
-    case provider.list_live(provider_opts) do
-      {:ok, handles} ->
-        {:ok, Enum.map(handles, &wrap_provider_handle(&1, provider, opts, owner))}
-
-      {:error, reason} ->
-        {:error, reason}
+    if (provider_opts[:owner] || owner) == owner do
+      {:ok, provider, Keyword.put(provider_opts, :owner, owner), owner}
+    else
+      {:error, :conflicting_provider_owner}
     end
   end
+
+  defp match_provider(
+         %__MODULE__{provider: provider, provider_handle: handle} = sandbox,
+         provider,
+         owner,
+         match
+       )
+       when not is_nil(handle) do
+    if is_map(handle) and
+         (Map.get(handle, :owner, owner) != owner or
+            Map.get(handle, :session_key, sandbox.session_key) != sandbox.session_key) do
+      :skip
+    else
+      case match.(handle) do
+        {:ok, recovered} -> {:ok, %{sandbox | provider_handle: recovered}}
+        other -> other
+      end
+    end
+  end
+
+  defp match_provider(_unknown, _provider, _owner, _match), do: :skip
 
   # The reaper keys orphans on handle.session_key and re-checks handle.owner, so
   # both have to be lifted out of the provider handle and onto this one.
@@ -433,7 +459,7 @@ defmodule CrowdControl.Backend.Sandboxd do
       provider_handle: provider_handle,
       endpoint: nil,
       session_key: Map.get(provider_handle, :session_key),
-      owner: Map.get(provider_handle, :owner) || owner,
+      owner: Map.get(provider_handle, :owner, owner),
       config: opts
     }
   end

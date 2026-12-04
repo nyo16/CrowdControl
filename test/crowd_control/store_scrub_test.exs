@@ -109,6 +109,27 @@ defmodule CrowdControl.StoreScrubTest do
              ]
     end
 
+    test "drops OAuth and the entire launch-only provider at every supported option level" do
+      headers = %{"x-gateway" => "SECRET-header"}
+
+      for spec <- [
+            [api_key: "SECRET-key", headers: headers],
+            %{api_key: "SECRET-key", headers: headers},
+            %{"api_key" => "SECRET-key", "headers" => headers},
+            %{:headers => headers, "api_key" => "SECRET-key"}
+          ] do
+        credentials = [custom_provider: spec, oauth_token: "SECRET-oauth"]
+        provider = {Mod.Provider, [region: "eu"] ++ credentials}
+        backend = {Mod.Backend, [provider: provider] ++ credentials}
+
+        assert Store.scrub_opts([backend: backend, model: "gateway/model"] ++ credentials) ==
+                 [
+                   backend: {Mod.Backend, provider: {Mod.Provider, region: "eu"}},
+                   model: "gateway/model"
+                 ]
+      end
+    end
+
     test "leaves a module-only backend and non-keyword values alone" do
       assert Store.scrub_opts(backend: Mod.Backend, timeout: 1) == [
                backend: Mod.Backend,

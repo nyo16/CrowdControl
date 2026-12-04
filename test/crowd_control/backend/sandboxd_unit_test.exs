@@ -114,19 +114,16 @@ defmodule CrowdControl.Backend.SandboxdUnitTest do
     end
 
     test "an abnormal exit from the stream task still produces exactly one :eof" do
-      # Finch spawn_links its worker to the reader, so without trap_exit an
-      # abnormal task exit kills the reader before it can cast :eof — and
-      # Session never monitors the reader, so the session would die with no
-      # end-of-stream at all. Asserted through the contract rather than by
-      # inspecting the flag, because the flag is set asynchronously.
-      endpoint = endpoint(fn req -> {req, Req.Response.new(status: 200, body: "")} end)
+      # Finch links its worker to the process opening the stream. Fail that
+      # worker in the adapter, not the reader before it has opened the stream.
+      endpoint =
+        endpoint(fn req ->
+          spawn_link(fn -> exit(:boom) end)
+          {req, Req.Response.new(status: 200, body: "")}
+        end)
 
-      {:ok, reader} =
+      {:ok, _reader} =
         Sandboxd.start_reader(handle(endpoint: endpoint), self(), Backend.new_cursor())
-
-      # From a third process, not from the test: the test process *is* the
-      # session here, and the session exiting is deliberately not an error.
-      spawn(fn -> Process.exit(reader, :boom) end)
 
       assert_receive {:"$gen_cast", :eof}, 1_000
       refute_receive {:"$gen_cast", :eof}, 100

@@ -1,11 +1,11 @@
 # CrowdControl
 
-[![CI](https://github.com/nyo16/CrowdControl/actions/workflows/ci.yml/badge.svg)](https://github.com/nyo16/CrowdControl/actions/workflows/ci.yml)
+[![CI on master](https://github.com/nyo16/CrowdControl/actions/workflows/ci.yml/badge.svg?branch=master&event=push)](https://github.com/nyo16/CrowdControl/actions/workflows/ci.yml?query=branch%3Amaster+event%3Apush)
 [![Hex.pm](https://img.shields.io/hexpm/v/crowd_control.svg)](https://hex.pm/packages/crowd_control)
 [![HexDocs](https://img.shields.io/badge/hex-docs-blue.svg)](https://hexdocs.pm/crowd_control)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/nyo16/CrowdControl/blob/master/LICENSE)
 
-Orchestrate many [Claude Code](https://github.com/anthropics/claude-code) / [Open Code](https://github.com/anthropics/open-code) / [omp](https://omp.sh/) CLI instances in parallel from Elixir.
+Orchestrate [Claude Code](https://github.com/anthropics/claude-code) and [omp](https://omp.sh/) CLI sessions in parallel from Elixir.
 
 Built on [net_runner](https://hex.pm/packages/net_runner) for zero-zombie subprocess management with NIF-based backpressure. Security disclosures: see [`SECURITY.md`](SECURITY.md). Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md). Runnable examples: [`examples/`](https://github.com/nyo16/CrowdControl/tree/master/examples).
 
@@ -40,26 +40,28 @@ graph LR
 
 ## Features
 
-- Run N Claude Code / Open Code / omp sessions in parallel
+- Run N Claude Code and omp sessions in parallel
 - Fan-out the same prompt across different models
 - Multi-turn conversations with subscriber-based message delivery
 - Fault-isolated sessions via OTP DynamicSupervisor
 - Zero zombie OS processes guaranteed by net_runner's Shepherd
 - Docker support with project directory mounting
 - Sandbox each session in a container, a Compose stack or a GCE spot VM — one transport, pluggable [providers](#sandbox-providers)
-- Works with the `claude`, `open-code` and `omp` CLIs — one message contract for all three
+- Subscribe to the same message contract for both CLIs
 - **Security hardened**: non-root Docker container, API key protection, capability dropping, resource limits
 - Configurable session concurrency limits and timeouts
 - Input validation and structured logging
 
 ## Installation
 
+Build with Elixir 1.19 or later (1.x), Erlang/OTP 28 or later, `make`, and a C compiler for `net_runner`. To run the quick start, install `claude` on your `PATH` and [authenticate it](#authentication). For omp, see [Using omp](#using-omp-oh-my-pi).
+
 ### As a dependency
 
 ```elixir
 def deps do
   [
-    {:crowd_control, "~> 0.5.1"}
+    {:crowd_control, "~> 0.5.2"}
   ]
 end
 ```
@@ -67,11 +69,13 @@ end
 ### From source
 
 ```bash
-git clone git@github.com:nyo16/CrowdControl.git
+git clone https://github.com/nyo16/CrowdControl.git
 cd CrowdControl
 mix deps.get
 mix compile
 ```
+
+To check a source installation without credentials or an agent CLI, run `mix test test/smoke/local_lifecycle_test.exs`. It exercises local sessions using a subprocess fixture.
 
 ## Quick Start
 
@@ -171,18 +175,9 @@ end
 Listener.loop()
 ```
 
-### Using Open Code
+### Custom executables
 
-```elixir
-# Single session with open-code
-CrowdControl.run("Hello", executable: "open-code", permission_mode: "bypassPermissions")
-
-# Mix claude and open-code in the same parallel run
-CrowdControl.run_many("Explain recursion", [
-  [executable: "claude", model: "sonnet", permission_mode: "bypassPermissions"],
-  [executable: "open-code", permission_mode: "bypassPermissions"]
-])
-```
+Use `:executable` to select a different binary that implements the selected adapter’s protocol. The Claude Code adapter expects bidirectional `stream-json`; upstream OpenCode's `opencode run --format json` is a different protocol and is not supported.
 
 ### Using omp (Oh My Pi)
 
@@ -203,10 +198,9 @@ CrowdControl.run("Summarize this repo",
   no_session_persistence: true
 )
 
-# Fan the same prompt across all three CLIs
+# Fan the same prompt across both CLIs
 CrowdControl.run_many("Explain recursion", [
   [executable: "claude", model: "sonnet", permission_mode: "bypassPermissions"],
-  [executable: "open-code", permission_mode: "bypassPermissions"],
   [agent: :omp, permission_mode: "bypassPermissions"]
 ])
 ```
@@ -501,9 +495,10 @@ CrowdControl.run_many("Refactor this module for clarity", opts_list, budget_usd:
 CrowdControl.collect(sessions, 600_000, budget_usd: 5.0)
 ```
 
-The fleet budget sums each session's latest `total_cost_usd`, which the CLI
-counts for its whole process (for an omp session, the sum of its per-turn
-costs). Against a non-Anthropic endpoint the CLI prices
+The fleet budget sums Claude Code's latest cumulative `total_cost_usd` per session.
+For omp it sums the per-turn costs that this collector sees, including replayed
+results still in history; turns lost to history eviction or reattachment are not counted.
+Against a non-Anthropic endpoint the CLI prices
 tokens by a table that does not know the model, so the number means nothing
 there.
 
@@ -689,7 +684,7 @@ exec `Env` array; Sandboxd uses the body of the agent's exec request.
 
 ### Which option do I pass?
 
-| You have | `agent: :claude` / `:open_code` | `agent: :omp` |
+| You have | `agent: :claude` | `agent: :omp` |
 |---|---|---|
 | **API key** (pay-per-use) | `api_key: "sk-ant-…"` → `ANTHROPIC_API_KEY` | same |
 | **Subscription**, headless (Pro/Max/Team) | `oauth_token: "…"` from `claude setup-token` → `CLAUDE_CODE_OAUTH_TOKEN` | `oauth_token: "…"` → `ANTHROPIC_OAUTH_TOKEN` |
@@ -949,7 +944,7 @@ The container has built-in template configs at `/config/templates/`:
 | `claude_settings_permissive.json` | Permissive settings (all tools allowed) |
 | `mcp_servers.json` | MCP server config (filesystem + GitHub) |
 | `agents.json` | Pre-built agents (reviewer, refactorer, documenter, tester) |
-| `opencode_settings.json` | Open Code provider/tool configuration |
+| `opencode_settings.json` | Standalone OpenCode config; not used by either CrowdControl adapter |
 
 Use them directly or as a starting point:
 
@@ -1082,7 +1077,7 @@ graph TD
         CC[CrowdControl]
         CC --> S1[Session 1<br/>claude CLI]
         CC --> S2[Session 2<br/>claude CLI]
-        CC --> S3[Session 3<br/>open-code CLI]
+        CC --> S3[Session 3<br/>omp CLI]
 
         WS1[/workspace]
         WS2[/projects/api]
@@ -1766,7 +1761,7 @@ both the argv the CLI is launched with and the wire format it speaks:
 | `:agent` | Adapter | CLI |
 |----------|---------|-----|
 | `:claude` (default), `:claude_code` | `CrowdControl.Agent.ClaudeCode` | `claude` — `--output-format stream-json` |
-| `:open_code`, `:opencode` | `CrowdControl.Agent.ClaudeCode` | `open-code` — same wire format; the binary is still chosen by `executable: "open-code"` |
+| `:open_code`, `:opencode` | `CrowdControl.Agent.ClaudeCode` | Legacy aliases for the Claude Code adapter, **not** an upstream OpenCode adapter |
 | `:omp` | `CrowdControl.Agent.Omp` | `omp --mode rpc` — see [Using omp](#using-omp-oh-my-pi) |
 
 Omit `:agent` and it is inferred from the `:executable` basename (`"omp"` =>
@@ -1822,7 +1817,7 @@ options — see `CrowdControl.Agent.Omp`.
 | `:timeout` | Turn deadline in milliseconds (default `300_000`; `nil` / `:infinity` to disable) |
 | `:idle_timeout` | Milliseconds a turn may produce no output before it is interrupted, then expired with `{:timeout, :idle_expired}` (default: off) |
 | `:max_prompt_size` | Maximum prompt size in bytes (default: `nil` / no limit) |
-| `:max_line_bytes` | Cap on a single newline-free output line (default `1_048_576`); past it the session stops with `{:error, :line_too_large}` |
+| `:max_line_bytes` | Cap on the unfinished line buffered between stdout reads (default `1_048_576`); past it the session stops with `{:error, :line_too_large}`. Complete lines in the current read are not subject to this cap. |
 | `:max_stream_bytes` | Cap on a session's total output (default: `nil` / no limit); past it the sandbox is destroyed with `{:error, :stream_too_large}` |
 | `:max_messages` | Messages kept for `get_messages/1` (default `10_000`) |
 
@@ -1912,7 +1907,7 @@ graph TD
     C1 --> E1[Reader Process<br/>stdout drain]
     C2 --> D2[NetRunner.Process<br/>claude CLI]
     C2 --> E2[Reader Process<br/>stdout drain]
-    C3 --> D3[NetRunner.Process<br/>open-code CLI]
+    C3 --> D3[NetRunner.Process<br/>omp CLI]
     C3 --> E3[Reader Process<br/>stdout drain]
 
     style A fill:#4a9eff,color:#fff
@@ -2139,8 +2134,8 @@ See the [Docker](#docker) section for container hardening details (non-root user
 
 - Elixir >= 1.19
 - Erlang/OTP 28 or newer (CI tests Elixir 1.19 / OTP 28 and Elixir 1.20.2 / OTP 29.0.3)
-- C compiler (gcc or clang) for net_runner NIF
-- At least one agent CLI: `claude` ([install](https://docs.anthropic.com/en/docs/claude-code)), `open-code`, or `omp` ([omp.sh](https://omp.sh/))
+- `make` and a C compiler (gcc or clang) for net_runner's native components
+- For live turns, `claude` ([install](https://docs.anthropic.com/en/docs/claude-code)) or `omp` ([install](https://omp.sh/))
 - A credential for the agent, e.g. `ANTHROPIC_API_KEY` — see [Authentication](#authentication)
 
 ## License

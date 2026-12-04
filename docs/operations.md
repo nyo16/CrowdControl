@@ -171,16 +171,17 @@ Two mechanisms, applied on the way to the store — the opts once, when the sess
 starts (`Session.persisted_opts/2`), the handle on every write (`Session.persist/1`):
 
 * `CrowdControl.Store.scrub_opts/1` drops every key in
-  `CrowdControl.Store.secret_keys/0` — `:api_key`, `:session_token`, `:env`,
-  `:proxy_token`, `:auth_token`, `:sandboxd_secret`, `:gce_config` — from the opts,
-  at every level: inside a `backend: {module, config}` tuple and a nested
-  `provider: {module, config}` too, and every `:services` spec keeps its shape
+  `CrowdControl.Store.secret_keys/0` — `:api_key`, `:oauth_token`, `:session_token`,
+  `:env`, `:proxy_token`, `:auth_token`, `:sandboxd_secret`, `:gce_config`, and
+  the entire omp `:custom_provider` launch spec (including its URL and headers).
+  This applies inside `backend: {module, config}` and `provider: {module, config}`
+  tuples too. Every `:services` spec keeps its shape
   without `:env` and `:files`, which is exactly where a proxy's upstream key or a
   database password lives. Nothing about reattaching a session needs any of it:
   the sandbox already holds whatever environment it was started with.
 * `CrowdControl.Backend.scrub/2` delegates to the backend's (and then the
   provider's) `scrub/1` for the handle. `Backend.Sandboxd` drops the endpoint
-  wholesale; `Provider.Gce` rebuilds its handle from five fields;
+  wholesale; `Provider.Gce` retains only recovery identifiers and the API endpoint fingerprint;
   `Backend.Docker`, `Backend.Kubernetes`, `Provider.Docker` and `Provider.Compose`
   run their handle's config through `scrub_opts/1`.
 
@@ -190,6 +191,23 @@ opts — but a caller *may* pass it, and a stray copy in a persisted record woul
 defeat the entire point of deriving the agent token instead of storing it.
 `:gce_config` is not a secret by name, which is exactly why it needs naming: it
 holds a `%GcpCompute.Config{}` carrying a live token-provider argument.
+
+### Upgrading stores written before 0.5.2
+
+Restart the node on 0.5.2. ETS records disappear on a node restart. DETS
+rewrites affected records before exposing the table; session keys, cursors,
+owners and control state are preserved. **Rotate any OAuth token, gateway
+key or header credential supplied to affected remote sessions.** A rewritten
+DETS object is not secure erasure: restrict access to the old file, backups
+and snapshots, and retire those copies under your retention policy.
+
+For a custom store, `Store.get/1` and `Store.all/0` strip these launch options
+on recovery but do not update storage. Stop all writers, rewrite each record
+under its existing key with `CrowdControl.Store.scrub_record/1`, then resume.
+That helper covers session opts and built-in handles; review any opaque plugin
+handle using the plugin's own data format. Do not run a read-and-rewrite loop
+against live sessions: it can restore an older cursor or resurrect a deleted
+record. Low-level store writes take already scrubbed records.
 
 ## Reaper
 
@@ -387,15 +405,15 @@ predate the restart. What it keeps from the record is the cursor.
 1. **A durable store.** `Store.ETS` dies with the VM, so its records are gone before
    the sweep runs and every live sandbox looks like an orphan. Use `Store.DETS` (or
    your own implementation).
-2. **The same `:owner_id`.** Records are matched on `backend == module and owner ==
-   owner`, and `list_live/1` filters owner-side. A node that comes back with a
+2. **The same `:owner_id` and inventory.** The reaper uses the owner to list
+   sandboxes, and a listing from another provider cannot prove a record stale. A node with a
    different owner id sees neither its records nor its sandboxes. If it is the
    default `to_string(node())`, the node name must be stable.
 3. **The same `:sandboxd_secret`**, for anything on `Backend.Sandboxd`. The agent
    token is re-derived from the persisted `session_key`; `Provider.Gce` re-derives
    its ed25519 tunnel keypair from the same token.
 4. **Reattach-time configuration for anything `scrub/1` dropped.** `Provider.Gce`
-   keeps five fields and nothing else, so a node needs
+   drops the runtime client configuration, so a node needs
    `config :crowd_control, gce: [project: …, zone: …]` — and anything non-default
    among `:agent_port`, `:ready_timeout`, `:ssh_port` — from configuration rather
    than from the record.

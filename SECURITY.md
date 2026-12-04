@@ -47,7 +47,7 @@ In scope:
 
 Out of scope:
 
-- Vulnerabilities in the upstream `claude` / `opencode` / `omp` CLIs.
+- Vulnerabilities in the upstream `claude` / `omp` CLIs.
 - Vulnerabilities in `net_runner` (report upstream).
 - Issues that require the attacker to already have local code-execution
   on the host where the library runs.
@@ -237,12 +237,15 @@ host. `:user` and `:readonly_rootfs` are opt-in because they break images that
 expect root or write outside the tmpfs mounts; **enable both where your image
 supports it.**
 
-**Credentials are never persisted.** `CrowdControl.Store` records can outlive
-the VM on disk, so `:api_key`, `:session_token`, and `:env` are stripped from
-both the session opts and the backend handle before anything is written.
-Nothing about reattaching needs them — the sandbox already holds the
-environment it was started with. `Store.DETS` additionally restricts its file
-to `0600` inside a `0700` directory.
+**Launch credentials do not belong in recovery records.** Before 0.5.2,
+remote session records could contain `:oauth_token` or omp `:custom_provider`
+credentials, including API keys and arbitrary header values. Upgrade, restart,
+and revoke or rotate any affected credentials. The patched release omits the
+entire provider spec and OAuth token from session options and built-in handle
+configs. DETS scrubs existing records on open, but rewriting a record does
+not erase old disk blocks, backups or snapshots. See the
+[store upgrade procedure](docs/operations.md#upgrading-stores-written-before-052)
+for custom stores and handling historical copies.
 
 ### The Kubernetes backend
 

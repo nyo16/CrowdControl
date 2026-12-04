@@ -105,10 +105,10 @@ defmodule CrowdControl.Provider.Gce do
 
   ## What is persisted, and what reattach needs
 
-  The `Store` record keeps five fields — project, zone, instance name, owner,
-  session key. `c:CrowdControl.Provider.scrub/1` drops everything else, because
-  everything else is either a credential (`%GcpCompute.Config{}` holds a live
-  token-provider argument; `:api_key`/`:env` may hold real keys) or a local pid.
+  The `Store` record keeps the project, zone, instance name, owner, session
+  key and a fingerprint of the Compute API endpoint. `c:CrowdControl.Provider.scrub/1`
+  drops client configuration (which can carry live credentials) and the local
+  tunnel pid.
 
   So a *different* node reattaching to a sandbox needs the client config from
   configuration rather than from the record:
@@ -239,6 +239,7 @@ defmodule CrowdControl.Provider.Gce do
 
   defstruct [
     :project,
+    :api_endpoint_id,
     :zone,
     :instance_name,
     :session_key,
@@ -249,6 +250,7 @@ defmodule CrowdControl.Provider.Gce do
 
   @type t :: %__MODULE__{
           project: String.t() | nil,
+          api_endpoint_id: binary() | nil,
           zone: String.t() | nil,
           instance_name: String.t() | nil,
           session_key: String.t() | nil,
@@ -273,6 +275,7 @@ defmodule CrowdControl.Provider.Gce do
 
   defp handle(opts, session_key, name, config) do
     %__MODULE__{
+      api_endpoint_id: :crypto.hash(:sha256, config.base_url),
       project: API.project(config),
       zone: API.zone(config),
       instance_name: name,
@@ -677,6 +680,7 @@ defmodule CrowdControl.Provider.Gce do
   defp handle_from_instance(instance, opts, config, owner) do
     %__MODULE__{
       project: API.project(config),
+      api_endpoint_id: :crypto.hash(:sha256, config.base_url),
       zone: API.zone(config),
       instance_name: instance.name,
       session_key: instance.labels[@session_label],
@@ -686,6 +690,33 @@ defmodule CrowdControl.Provider.Gce do
       owner: instance.metadata[@owner_metadata_key] || owner,
       config: opts
     }
+  end
+
+  @impl true
+  def list_inventory(opts) do
+    with {:ok, config} <- API.config(opts),
+         bound = Keyword.put(opts, :gce_config, config),
+         {:ok, live} <- list_live(bound) do
+      {:ok, live, inventory_matcher(config, bound)}
+    end
+  end
+
+  defp inventory_matcher(config, bound) do
+    endpoint_id = :crypto.hash(:sha256, config.base_url)
+    project = API.project(config)
+    zone = API.zone(config)
+
+    fn
+      %__MODULE__{project: ^project, zone: ^zone} = handle ->
+        case Map.get(handle, :api_endpoint_id) do
+          ^endpoint_id -> {:ok, %{handle | config: bound}}
+          nil -> :live_only
+          _ -> :skip
+        end
+
+      _ ->
+        :skip
+    end
   end
 
   @impl true
@@ -705,12 +736,13 @@ defmodule CrowdControl.Provider.Gce do
 
   @impl true
   def scrub(%__MODULE__{} = handle) do
-    # Rebuilt from five fields rather than edited: `config` can carry
+    # Rebuilt from non-secret identity rather than edited: `config` can carry
     # `:api_key`, `:env`, and a `%GcpCompute.Config{}` whose token provider is
     # a live credential, so a future option would leak by omission. `:tunnel`
     # is a local pid, meaningless in a record that outlives the node.
     %__MODULE__{
       project: handle.project,
+      api_endpoint_id: Map.get(handle, :api_endpoint_id),
       zone: handle.zone,
       instance_name: handle.instance_name,
       session_key: handle.session_key,

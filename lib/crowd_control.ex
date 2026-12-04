@@ -2,11 +2,11 @@ defmodule CrowdControl do
   @moduledoc """
   Orchestrate many coding-agent CLI instances in parallel.
 
-  Claude Code, Open Code and [omp](https://omp.sh/) are supported; pick one per
+  Claude Code and [omp](https://omp.sh/) are supported; pick one per
   session with `:agent` (see `CrowdControl.Agent`). Every agent reports through
   the same message contract, so a mixed fan-out collects uniformly.
 
-  See `CrowdControl.CLI.build_command/1` (Claude Code / Open Code) and
+  See `CrowdControl.CLI.build_command/1` (Claude Code) and
   `CrowdControl.Agent.Omp` (omp) for the full list of session options.
   """
 

@@ -40,15 +40,34 @@ defmodule CrowdControl.Store.DETS do
     Process.flag(:trap_exit, true)
     path = resolve_path(opts)
 
-    case :dets.open_file(@table, file: to_charlist(path), type: :set, auto_save: 1_000) do
-      {:ok, @table} ->
-        restrict_permissions(path)
-        Logger.info("CrowdControl.Store.DETS opened at #{path}")
-        {:ok, %{path: path}}
+    args = [file: to_charlist(path), type: :set, auto_save: 1_000]
 
-      {:error, reason} ->
-        {:stop, {:dets_open_failed, path, reason}}
+    # Direct table users do not pass through this GenServer. Keep the public
+    # name unopened until migration finishes, including on a supervisor restart:
+    # a concurrent checkpoint must never be overwritten by an older cursor.
+    with {:ok, private} <- :dets.open_file(make_ref(), args),
+         :ok <- restrict_permissions(path),
+         :ok <- scrub_existing(private, :dets.first(private)),
+         :ok <- :dets.close(private),
+         {:ok, @table} <- :dets.open_file(@table, args) do
+      Logger.info("CrowdControl.Store.DETS opened at #{path}")
+      {:ok, %{path: path}}
+    else
+      {:error, reason} -> {:stop, {:dets_open_failed, path, reason}}
     end
+  end
+
+  defp scrub_existing(_table, :"$end_of_table"), do: :ok
+
+  defp scrub_existing(table, key) do
+    next = :dets.next(table, key)
+    [{^key, record}] = :dets.lookup(table, key)
+    clean = CrowdControl.Store.scrub_record(record)
+
+    # Only replace existing objects; no keys are added or removed during the
+    # traversal. Closing this private table flushes the replacements to disk.
+    if clean !== record, do: :ok = :dets.insert(table, {key, clean})
+    scrub_existing(table, next)
   end
 
   @impl GenServer

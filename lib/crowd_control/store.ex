@@ -112,7 +112,7 @@ defmodule CrowdControl.Store do
           optional(:turns) => %{prompt_seq: non_neg_integer(), attributed: non_neg_integer()}
         }
 
-  @doc "Insert or replace the record for `key`."
+  @doc "Insert or replace an already scrubbed record for `key`."
   @callback put(key :: String.t(), t()) :: :ok
 
   @doc "Fetch a record, or `:error` if absent."
@@ -193,13 +193,18 @@ defmodule CrowdControl.Store do
 
   # --- Convenience dispatch to the configured store ---
 
-  @doc "Write via the configured store."
+  @doc "Write an already scrubbed record via the configured store. This is a low-level storage API."
   @spec put(String.t(), t()) :: :ok
   def put(key, record), do: impl().put(key, record)
 
-  @doc "Read via the configured store."
+  @doc "Read via the configured store, stripping launch credentials even from older records."
   @spec get(String.t()) :: {:ok, t()} | :error
-  def get(key), do: impl().get(key)
+  def get(key) do
+    case impl().get(key) do
+      {:ok, record} -> {:ok, scrub_record(record)}
+      :error -> :error
+    end
+  end
 
   @doc "Delete via the configured store."
   @spec delete(String.t()) :: :ok
@@ -222,6 +227,8 @@ defmodule CrowdControl.Store do
     [
       :api_key,
       :session_token,
+      :oauth_token,
+      :custom_provider,
       :env,
       :proxy_token,
       :auth_token,
@@ -244,6 +251,9 @@ defmodule CrowdControl.Store do
     * `secret_keys/0` are dropped from `opts`;
     * a `backend: {module, keyword}` tuple, and a `provider: {module, keyword}`
       tuple inside it, are scrubbed the same way, recursively;
+    * the entire omp `:custom_provider` spec is a launch option, not recovery
+      state. Its URL and arbitrary headers can carry credentials as well as its
+      API key, whether supplied as a keyword list or a map;
     * each `:services` spec loses `:env` and `:files` (see `scrub_services/1`).
 
   Every other option is kept as is: a reattached session rebuilds itself from
@@ -295,6 +305,38 @@ defmodule CrowdControl.Store do
   defp scrub_service(spec), do: spec
 
   @doc """
+  Remove launch credentials from a persisted record, preserving its cursor and
+  metadata. Useful for migrating a custom store while its writers are stopped.
+
+  Built-in handles contain known option lists. Third-party handles are opaque:
+  their live `scrub/1` callback is not a migration for already persisted data.
+  """
+  @spec scrub_record(t()) :: t()
+  def scrub_record(record) do
+    %{record | opts: scrub_opts(record.opts), handle: scrub_stored_handle(record.handle)}
+  end
+
+  defp scrub_stored_handle(%{__struct__: CrowdControl.Backend.Sandboxd} = handle) do
+    %{
+      handle
+      | config: scrub_opts(handle.config),
+        provider_handle: scrub_stored_handle(handle.provider_handle)
+    }
+  end
+
+  defp scrub_stored_handle(%{__struct__: module} = handle)
+       when module in [
+              CrowdControl.Backend.Docker,
+              CrowdControl.Backend.Kubernetes,
+              CrowdControl.Provider.Compose,
+              CrowdControl.Provider.Docker,
+              CrowdControl.Provider.Gce
+            ],
+       do: %{handle | config: scrub_opts(handle.config)}
+
+  defp scrub_stored_handle(handle), do: handle
+
+  @doc """
   Mint a new session key.
 
   Hex so it is safe as a container label value and a filename component.
@@ -302,7 +344,7 @@ defmodule CrowdControl.Store do
   @spec new_key() :: String.t()
   def new_key, do: 16 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
 
-  @doc "List via the configured store."
+  @doc "List via the configured store with the same legacy credential scrub as `get/1`."
   @spec all() :: [t()]
-  def all, do: impl().all()
+  def all, do: Enum.map(impl().all(), &scrub_record/1)
 end

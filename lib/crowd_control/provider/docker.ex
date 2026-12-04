@@ -93,6 +93,7 @@ defmodule CrowdControl.Provider.Docker do
 
   defstruct [
     :container_id,
+    :daemon_id,
     :network_name,
     :image,
     :session_key,
@@ -104,6 +105,7 @@ defmodule CrowdControl.Provider.Docker do
 
   @type t :: %__MODULE__{
           container_id: String.t() | nil,
+          daemon_id: binary() | nil,
           network_name: String.t() | nil,
           image: String.t() | nil,
           session_key: String.t() | nil,
@@ -117,11 +119,14 @@ defmodule CrowdControl.Provider.Docker do
 
   @impl true
   def acquire(opts) do
+    opts = API.pin_host(opts)
+
     with :ok <- ensure_req!(),
          {:ok, image} <- fetch_image(opts),
          {:ok, egress} <- fetch_egress(opts),
          {:ok, session_key} <- fetch_session_key(opts) do
       handle = %__MODULE__{
+        daemon_id: API.daemon_id(opts),
         image: image,
         session_key: session_key,
         owner: opts[:owner] || Store.owner_id(),
@@ -426,11 +431,15 @@ defmodule CrowdControl.Provider.Docker do
     end
   end
 
+  @impl true
+  def list_inventory(opts), do: API.list_inventory(__MODULE__, opts)
+
   defp handle_from_container(container, opts, owner) do
     labels = Map.get(container, "Labels") || %{}
     session_key = labels["crowd_control.session"]
 
     %__MODULE__{
+      daemon_id: API.daemon_id(opts),
       container_id: container["Id"],
       network_name: session_key && network_name(session_key),
       image: container["Image"],
@@ -464,7 +473,7 @@ defmodule CrowdControl.Provider.Docker do
     # :api_key, :session_token and :env. Store records are written to disk and
     # outlive the VM, and reconnecting needs none of it — the container already
     # holds the environment it was started with.
-    %{handle | config: Store.scrub_opts(handle.config)}
+    %{handle | config: API.scrub_config(handle.config)}
   end
 
   # --- Private ---

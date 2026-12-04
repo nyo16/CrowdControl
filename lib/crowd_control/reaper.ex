@@ -8,13 +8,19 @@ defmodule CrowdControl.Reaper do
 
   ## Reconciliation
 
-  For each configured backend, `list_live/1` is compared against `Store.all/0`:
+  Each successful `list_live/1` is authoritative only for its own inventory:
 
   | live? | stored? | action |
   |---|---|---|
   | yes | yes | reattach unless a session on this node already owns the key |
   | yes | no  | **orphan** — `destroy/1` it unless the key is held locally or within grace |
   | no  | yes | stale record — unless the key is held locally, attempt destroy, then delete the record |
+
+  A stale record is pruned only when `c:CrowdControl.Backend.list_inventory/1`
+  positively attributes it to the listed target. Legacy records without enough
+  target identity and custom backends without the callback are not pruned.
+  A key reported by multiple sandboxes is left untouched, not arbitrarily
+  attached or destroyed.
 
   Runs once at boot and then every `:sweep_interval` (default 5 minutes).
 
@@ -158,44 +164,71 @@ defmodule CrowdControl.Reaper do
   defp reconcile(state) do
     empty = %{reattached: 0, destroyed: 0, pruned: 0, skipped: 0, swept: 0}
 
-    Enum.reduce(state.backends, empty, fn backend_spec, acc ->
-      {module, config} = normalize_backend(backend_spec)
-      merge(acc, reconcile_backend(state, module, config))
+    state.backends
+    |> Enum.map(&normalize_backend/1)
+    |> Enum.uniq()
+    |> Enum.group_by(
+      fn {module, config} -> {module, config[:owner] || Store.owner_id()} end,
+      &elem(&1, 1)
+    )
+    |> Enum.reduce(empty, fn {{module, owner}, configs}, acc ->
+      {listings, acc} =
+        Enum.reduce(configs, {[], acc}, fn config, result ->
+          discover(module, Keyword.put(config, :owner, owner), result)
+        end)
+
+      # A key may be duplicated within a listing or across configured targets.
+      # See every successful listing before making an irreversible decision.
+      seen = Enum.reduce(listings, %{}, &index_live_keys/2)
+
+      complete? = length(listings) == length(configs)
+
+      Enum.reduce(listings, acc, fn {config, live, match}, counts ->
+        result = do_reconcile(state, module, owner, {match, complete?}, live, seen)
+        merge(counts, Map.put(result, :swept, sweep_orphans(module, config)))
+      end)
     end)
   end
 
-  defp reconcile_backend(state, module, config) do
-    owner = config[:owner] || Store.owner_id()
-    config = Keyword.put_new(config, :owner, owner)
+  defp index_live_keys({_config, live, _match}, seen) do
+    Enum.reduce(live, seen, fn handle, keys ->
+      Map.update(keys, session_key(handle), :unique, fn _ -> :ambiguous end)
+    end)
+  end
 
+  defp discover(module, config, {listings, counts}) do
     case safe_list_live(module, config) do
-      {:ok, live} ->
-        state
-        |> do_reconcile(module, owner, live)
-        |> Map.put(:swept, sweep_orphans(module, config))
+      {:ok, live, match} ->
+        {[{config, live, match} | listings], counts}
 
-      {:error, reason} ->
+      {:error, _reason} ->
         # FAIL-OPEN. Never infer "nothing is live" from a failed listing --
         # doing so would destroy every running sandbox on the next sweep.
         Logger.warning(
-          "Reaper: #{inspect(module)} list_live failed (#{inspect(reason)}); " <>
+          "Reaper: #{inspect(module)} inventory listing failed; " <>
             "skipping this backend. No sandboxes will be destroyed or pruned."
         )
 
-        %{reattached: 0, destroyed: 0, pruned: 0, skipped: 1, swept: 0}
+        {listings, %{counts | skipped: counts.skipped + 1}}
     end
   end
 
-  defp do_reconcile(state, module, owner, live) do
+  defp do_reconcile(state, module, owner, match, live, seen) do
     records = records_for(module, owner)
 
-    live_by_key = Map.new(live, &{session_key(&1), &1})
+    live_by_key =
+      for handle <- live,
+          key = session_key(handle),
+          is_binary(key) and seen[key] == :unique and owned_by?(handle, owner, key),
+          into: %{},
+          do: {key, handle}
+
     stored_keys = MapSet.new(records, & &1.key)
 
     unattached = Enum.reject(records, &Session.attached?(&1.key))
-    reattached = reattach_all(state, unattached, live_by_key)
-    destroyed = destroy_orphans(state, module, live_by_key, stored_keys, owner)
-    pruned = prune_stale(module, unattached, live_by_key)
+    reattached = reattach_all(state, match, unattached, live_by_key)
+    destroyed = destroy_orphans(state, module, live_by_key, stored_keys)
+    pruned = prune_stale(module, match, unattached, seen)
 
     %{reattached: reattached, destroyed: destroyed, pruned: pruned, skipped: 0}
   end
@@ -229,11 +262,13 @@ defmodule CrowdControl.Reaper do
   end
 
   # live + stored -> reattach
-  defp reattach_all(%{reattach?: false}, _records, _live), do: 0
+  defp reattach_all(%{reattach?: false}, _match, _records, _live), do: 0
 
-  defp reattach_all(state, records, live_by_key) do
+  defp reattach_all(state, match, records, live_by_key) do
     records
-    |> Enum.filter(&Map.has_key?(live_by_key, &1.key))
+    |> Enum.filter(fn record ->
+      Map.has_key?(live_by_key, record.key) and recovery_handle(match, record) != :skip
+    end)
     |> Enum.count(fn record ->
       # Discovery supplies the current handle; the child reads the cursor from
       # the store after it has claimed the key. Its start cannot provision.
@@ -258,11 +293,10 @@ defmodule CrowdControl.Reaper do
   end
 
   # live + not stored -> orphan
-  defp destroy_orphans(state, module, live_by_key, stored_keys, owner) do
+  defp destroy_orphans(state, module, live_by_key, stored_keys) do
     live_by_key
-    |> Enum.filter(fn {key, handle} ->
-      not MapSet.member?(stored_keys, key) and not Session.attached?(key) and
-        owned_by?(handle, owner, key)
+    |> Enum.filter(fn {key, _handle} ->
+      not MapSet.member?(stored_keys, key) and not Session.attached?(key)
     end)
     |> Enum.count(fn {key, handle} ->
       if within_grace?(module, handle, state.grace_ms) do
@@ -336,18 +370,44 @@ defmodule CrowdControl.Reaper do
   # It cannot destroy a *starting* sandbox either, which is the race the reap
   # grace window exists for: a record only exists after `provision/1` returned,
   # and `provision/1` does not return until the sandbox is running.
-  defp prune_stale(module, records, live_by_key) do
+  defp prune_stale(module, match, records, seen) do
     records
-    |> Enum.reject(&Map.has_key?(live_by_key, &1.key))
-    |> Enum.count(fn record ->
-      Logger.info("Reaper: pruning stale record #{record.key} and destroying its sandbox")
-      _ = Backend.safe(fn -> module.destroy(record.handle) end, :ok)
-      Store.delete(record.key)
-      true
-    end)
+    |> Enum.reject(&Map.has_key?(seen, &1.key))
+    |> Enum.count(&prune_record(module, match, &1))
+  end
+
+  defp prune_record(module, match, record) do
+    case recovery_handle(match, record) do
+      {:ok, handle} ->
+        Logger.info("Reaper: pruning stale record #{record.key} and destroying its sandbox")
+        _ = Backend.safe(fn -> module.destroy(handle) end, :ok)
+        Store.delete(record.key)
+        true
+
+      _ ->
+        false
+    end
   end
 
   # --- Helpers ---
+
+  defp recovery_handle({match, complete?}, record) do
+    key = session_key(record.handle)
+
+    if (is_nil(key) or key == record.key) and owned_by?(record.handle, record.owner, record.key) do
+      case Backend.safe(fn -> match.(record.handle) end, :skip) do
+        {:ok, _} = proven -> proven
+        :live_only when complete? -> :live_only
+        _ -> :skip
+      end
+    else
+      :skip
+    end
+  rescue
+    # An older handle that a callback cannot interpret is not proof of
+    # authority. Never log the handle or config (which may contain secrets).
+    _ -> :skip
+  end
 
   defp records_for(module, owner) do
     Enum.filter(Store.all(), &(&1.backend == module and &1.owner == owner))
@@ -361,9 +421,9 @@ defmodule CrowdControl.Reaper do
   end
 
   defp safe_list_live(module, config) do
-    Backend.safe(fn -> module.list_live(config) end, {:error, :list_live_exited})
+    Backend.safe(fn -> Backend.list_inventory(module, config) end, {:error, :list_live_exited})
   rescue
-    e -> {:error, {:exception, Exception.message(e)}}
+    e -> {:error, {:exception, e.__struct__}}
   end
 
   defp normalize_backend({module, config}) when is_atom(module) and is_list(config),

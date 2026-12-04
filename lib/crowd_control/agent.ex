@@ -9,9 +9,10 @@ defmodule CrowdControl.Agent do
 
   Built-in adapters:
 
-    * `CrowdControl.Agent.ClaudeCode` (`:claude`, `:claude_code`, `:open_code`) --
-      Claude Code's `--output-format stream-json` wire format, also spoken by the
-      `open-code` CLI.
+    * `CrowdControl.Agent.ClaudeCode` (`:claude`, `:claude_code`) --
+      Claude Code's `--output-format stream-json` wire format.
+      The legacy aliases `:open_code` and `:opencode` select this same adapter,
+      not a different executable. Upstream OpenCode is not supported.
     * `CrowdControl.Agent.Omp` (`:omp`) -- [Oh My Pi](https://omp.sh/) in
       `--mode rpc`, its newline-delimited JSON-RPC protocol.
 

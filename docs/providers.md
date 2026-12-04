@@ -886,8 +886,9 @@ non-terminating pagination as `{:gce, {:list_page_limit, pages}}`, an error, rat
 than capping it into a short list: a truncated list makes the reaper prune live
 sandboxes.
 
-`scrub/1` rebuilds the handle from five fields — project, zone, instance name,
-owner, session key — rather than editing it, because `config` can carry `:api_key`,
+`scrub/1` rebuilds the handle from project, zone, instance name, owner, session key,
+and a SHA-256 fingerprint of the Compute API endpoint. It does not persist the
+endpoint or client configuration, because `config` can carry `:api_key`,
 `:env`, and a `%GcpCompute.Config{}` whose token provider is a live credential, so a
 future option would leak by omission. `:tunnel` is a local pid, meaningless in a
 record that outlives the node.
