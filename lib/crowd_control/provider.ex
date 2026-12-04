@@ -166,6 +166,15 @@ defmodule CrowdControl.Provider do
   @callback list_live(opts :: keyword()) :: {:ok, [handle()]} | {:error, term()}
 
   @doc """
+  List a single inventory and return a matcher for its persisted handles.
+  See `c:CrowdControl.Backend.list_inventory/1`. Without this callback an
+  unambiguous owned live key can be recovered, but a provider listing cannot
+  authorize teardown of a stored sandbox based on absence.
+  """
+  @callback list_inventory(keyword()) ::
+              {:ok, [handle()], CrowdControl.Backend.inventory_matcher()} | {:error, term()}
+
+  @doc """
   Age of the sandbox in milliseconds, or `nil` if unknown.
 
   `CrowdControl.Reaper` uses it to spare sandboxes still inside the reap grace
@@ -200,7 +209,7 @@ defmodule CrowdControl.Provider do
   """
   @callback scrub(handle()) :: handle()
 
-  @optional_callbacks age_ms: 1, scrub: 1
+  @optional_callbacks age_ms: 1, scrub: 1, list_inventory: 1
 
   @doc """
   Resolve the `:provider` option into `{module, opts}`.

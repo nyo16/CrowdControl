@@ -7,8 +7,14 @@ standalone `.exs` that you can execute with:
 mix run examples/<name>.exs
 ```
 
-You need a working `claude`, `opencode`, or `omp` binary on your `PATH` and a
-valid API key in `ANTHROPIC_API_KEY` (or pass `:api_key` per-session).
+Run from the repository root with Elixir 1.19 or later in the 1.x series.
+Install the project dependencies with `mix deps.get` first.
+
+For local Claude Code examples, install `claude` on your `PATH` and set
+`ANTHROPIC_API_KEY` for scripts that fetch it. The omp examples use `omp`
+and its configured model provider; the mixed run in `omp_agent.exs` also
+requires an authenticated `claude`. Sandbox examples have their own
+prerequisites below and do not require a local agent CLI.
 
 | Example | Demonstrates |
 |---------|--------------|

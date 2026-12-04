@@ -15,7 +15,7 @@ alias CrowdControl.Session
 Session.subscribe(session)
 :ok = Session.send_prompt(session, "Count from 1 to 10, one number per line.")
 
-defmodule Stream do
+defmodule CrowdControl.Examples.Streaming do
   def run(session) do
     receive do
       {:crowd_control, ^session,
@@ -35,5 +35,5 @@ defmodule Stream do
   end
 end
 
-Stream.run(session)
+CrowdControl.Examples.Streaming.run(session)
 Session.stop(session)

@@ -23,6 +23,46 @@ defmodule CrowdControl.StoreTest do
     )
   end
 
+  defp legacy_record(key) do
+    provider = CrowdControl.Provider.Compose
+    backend = CrowdControl.Backend.Sandboxd
+
+    config = [
+      oauth_token: "SECRET-oauth",
+      custom_provider: %{
+        "api_key" => "SECRET-key",
+        "headers" => %{"x-gateway" => "SECRET-header"}
+      },
+      image: "sandbox"
+    ]
+
+    handle =
+      struct!(backend,
+        provider: provider,
+        provider_handle: struct!(provider, config: config),
+        config: config
+      )
+
+    opts = [backend: {backend, provider: {provider, config}}]
+
+    dirty =
+      record(key, opts: opts, backend: backend, handle: handle, byte_offset: 71, buffer: "half")
+
+    safe = [image: "sandbox"]
+
+    clean = %{
+      dirty
+      | opts: [backend: {backend, provider: {provider, safe}}],
+        handle: %{
+          handle
+          | config: safe,
+            provider_handle: %{handle.provider_handle | config: safe}
+        }
+    }
+
+    {dirty, clean}
+  end
+
   # One suite, both implementations. A store that passes here is substitutable;
   # that substitutability is the entire point of the behaviour.
   for store <- [ETS, DETS] do
@@ -112,7 +152,72 @@ defmodule CrowdControl.StoreTest do
     end
   end
 
+  test "the first remote checkpoint has no OAuth or gateway credentials before the CLI responds" do
+    mock = CrowdControl.Backend.Mock
+    ctl = start_supervised!({mock, []})
+
+    gateway = %{"base_url" => "https://gateway.test/v1", "api_key" => "SECRET-key"}
+
+    opts = [
+      agent: :omp,
+      oauth_token: "SECRET-oauth",
+      sandbox_agent_dir: true,
+      backend: {mock, mock: ctl, custom_provider: gateway}
+    ]
+
+    pid = start_supervised!({Session, opts})
+    key = :sys.get_state(pid).store_key
+    on_exit(fn -> Store.delete(key) end)
+
+    # Inspect the stored object, not Store.get/1's sanitized recovery view.
+    assert [{^key, checkpoint}] = :ets.lookup(ETS.table(), key)
+    assert checkpoint.session_id == nil
+    assert Keyword.fetch!(checkpoint.opts, :backend) == {mock, mock: ctl}
+    assert :binary.match(:erlang.term_to_binary(checkpoint), "SECRET-") == :nomatch
+  end
+
+  test "point and enumeration reads scrub a legacy record without rewriting a stale cursor" do
+    key = Store.new_key()
+    {dirty, clean} = legacy_record(key)
+    on_exit(fn -> ETS.delete(key) end)
+    :ok = ETS.put(key, dirty)
+
+    assert {:ok, ^clean} = Store.get(key)
+    assert Enum.find(Store.all(), &(&1.key == key)) == clean
+    assert {:ok, ^dirty} = ETS.get(key)
+  end
+
+  test "migration removes launch options from each direct backend's stored handle" do
+    for backend <- [CrowdControl.Backend.Docker, CrowdControl.Backend.Kubernetes] do
+      handle = struct!(backend, config: [context: "keep", oauth_token: "SECRET-oauth"])
+      rec = record("direct", backend: backend, handle: handle)
+      assert Store.scrub_record(rec) == %{rec | handle: %{handle | config: [context: "keep"]}}
+    end
+  end
+
+  test "migration leaves opaque plugin handles alone, even when they have a config field" do
+    rec = record("opaque", handle: %{config: {:plugin, :opaque}}, opts: [oauth_token: "old"])
+    assert Store.scrub_record(rec) == %{rec | opts: []}
+  end
+
   describe "Store.DETS durability" do
+    @tag :tmp_dir
+    test "opening an old file rewrites its records without losing recovery state", %{tmp_dir: dir} do
+      path = Path.join(dir, "legacy.dets") |> to_charlist()
+      {dirty, clean} = legacy_record("legacy")
+      {:ok, table} = :dets.open_file(make_ref(), file: path)
+      :ok = :dets.insert(table, {"legacy", dirty})
+      :ok = :dets.close(table)
+
+      start_supervised!({DETS, path: to_string(path)})
+      assert {:ok, ^clean} = DETS.get("legacy")
+      :ok = stop_supervised(DETS)
+
+      {:ok, table} = :dets.open_file(path)
+      assert [{"legacy", ^clean}] = :dets.lookup(table, "legacy")
+      :ok = :dets.close(table)
+    end
+
     test "records survive a close and reopen cycle" do
       path =
         Path.join(

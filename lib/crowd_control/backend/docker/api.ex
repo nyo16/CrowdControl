@@ -55,8 +55,51 @@ defmodule CrowdControl.Backend.Docker.API do
   @doc "The configured Docker host, defaulting to the standard Unix socket."
   @spec host(config()) :: String.t()
   def host(config) do
-    config[:docker_host] || Application.get_env(:crowd_control, :docker_host) || @default_host
+    config[:docker_host] || config[:resolved_docker_host] ||
+      Application.get_env(:crowd_control, :docker_host) || @default_host
   end
+
+  @doc false
+  def pin_host(opts) do
+    if opts[:docker_host], do: opts, else: Keyword.put(opts, :resolved_docker_host, host(opts))
+  end
+
+  @doc false
+  def scrub_config(opts) do
+    opts |> Keyword.delete(:resolved_docker_host) |> CrowdControl.Store.scrub_opts()
+  end
+
+  @doc false
+  def daemon_id(opts), do: :crypto.hash(:sha256, host(opts))
+
+  @doc false
+  def list_inventory(module, opts) do
+    opts = pin_host(opts)
+    id = daemon_id(opts)
+
+    with {:ok, live} <- module.list_live(opts) do
+      {:ok, live,
+       fn
+         %{__struct__: ^module} = handle -> recovery_handle(handle, id, opts)
+         _unknown -> :skip
+       end}
+    end
+  end
+
+  defp recovery_handle(handle, id, opts) do
+    # Older handles can prove where they came from only if the caller supplied
+    # the daemon explicitly. Today's application default is not that evidence.
+    saved = Map.get(handle, :daemon_id) || explicit_daemon_id(handle.config[:docker_host])
+
+    cond do
+      is_nil(saved) -> :live_only
+      saved == id -> {:ok, %{handle | config: opts}}
+      true -> :skip
+    end
+  end
+
+  defp explicit_daemon_id(host) when is_binary(host), do: :crypto.hash(:sha256, host)
+  defp explicit_daemon_id(_), do: nil
 
   @doc """
   Issue a request, returning the decoded body on 2xx.

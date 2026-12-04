@@ -402,6 +402,7 @@ defmodule CrowdControl.Backend.Kubernetes do
   defstruct [
     :pod_name,
     :namespace,
+    :cluster_id,
     :image,
     :tee_path,
     :fifo_path,
@@ -423,6 +424,7 @@ defmodule CrowdControl.Backend.Kubernetes do
   @type t :: %__MODULE__{
           pod_name: String.t() | nil,
           namespace: String.t() | nil,
+          cluster_id: binary() | nil,
           image: String.t() | nil,
           tee_path: String.t(),
           fifo_path: String.t(),
@@ -473,7 +475,7 @@ defmodule CrowdControl.Backend.Kubernetes do
            :ok <- network_preflight!(handle, services),
            handle = %{handle | sweep_after_ms: sweep_after(opts)},
            :ok <- create_objects(handle, services) do
-        {:ok, handle}
+        {:ok, %{handle | cluster_id: cluster_id(opts)}}
       end
     end
   end
@@ -2236,6 +2238,40 @@ defmodule CrowdControl.Backend.Kubernetes do
     end
   end
 
+  @impl true
+  def list_inventory(opts) do
+    with {:ok, live} <- list_live(opts) do
+      {:ok, live, inventory_matcher(opts)}
+    end
+  end
+
+  defp inventory_matcher(opts) do
+    namespace = API.namespace(opts)
+    cluster = cluster_id(opts)
+
+    fn
+      %__MODULE__{namespace: ^namespace} = handle ->
+        case Map.get(handle, :cluster_id) || legacy_cluster_id(handle.config) do
+          nil -> :live_only
+          ^cluster -> {:ok, %{handle | config: opts}}
+          _ -> :skip
+        end
+
+      _ ->
+        :skip
+    end
+  end
+
+  # A loaded kubeconfig contains the original endpoint. A pipeline/module
+  # would resolve against today's environment, so it cannot identify old Pods.
+  defp legacy_cluster_id(config) do
+    if match?(%{__struct__: Kubereq.Kubeconfig}, config[:kubeconfig]), do: cluster_id(config)
+  end
+
+  defp cluster_id(opts) do
+    if url = API.cluster_url(opts), do: :crypto.hash(:sha256, url)
+  end
+
   defp handle_from_pod(pod, opts, owner) do
     metadata = pod["metadata"] || %{}
     labels = metadata["labels"] || %{}
@@ -2243,6 +2279,7 @@ defmodule CrowdControl.Backend.Kubernetes do
     container = pod |> get_in(["spec", "containers"]) |> List.wrap() |> List.first() || %{}
 
     %__MODULE__{
+      cluster_id: cluster_id(opts),
       pod_name: metadata["name"],
       namespace: metadata["namespace"],
       image: container["image"],

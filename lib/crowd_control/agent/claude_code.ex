@@ -2,8 +2,8 @@ defmodule CrowdControl.Agent.ClaudeCode do
   @moduledoc """
   `CrowdControl.Agent` adapter for the Claude Code stream-json wire format.
 
-  Also drives the `open-code` CLI, which speaks the same protocol; pass
-  `executable: "open-code"`.
+  Set `:executable` to use a wrapper that accepts Claude Code's flags and
+  stream-json protocol. Upstream OpenCode uses a different protocol.
 
   Argv construction lives in `CrowdControl.CLI` and framing in
   `CrowdControl.Protocol`; this module only binds the two to the behaviour.

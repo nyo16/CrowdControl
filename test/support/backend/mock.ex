@@ -197,6 +197,20 @@ defmodule CrowdControl.Backend.Mock do
   end
 
   @impl true
+  def list_inventory(opts) do
+    ctl = opts[:mock]
+
+    with {:ok, live} <- list_live(opts) do
+      {:ok, live,
+       fn
+         %__MODULE__{ctl: nil} -> :live_only
+         %__MODULE__{ctl: ^ctl} = handle -> {:ok, handle}
+         _ -> :skip
+       end}
+    end
+  end
+
+  @impl true
   def reattach(%__MODULE__{ctl: ctl} = handle, cursor) do
     record(ctl, :reattach)
     Agent.update(ctl, &Map.put(&1, :reattach_cursor, cursor))

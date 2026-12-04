@@ -3,6 +3,8 @@ defmodule CrowdControl.ReaperTest do
   use ExUnit.Case, async: false
 
   alias CrowdControl.Backend.Mock
+  alias CrowdControl.Backend.Sandboxd
+  alias CrowdControl.Provider
   alias CrowdControl.{Reaper, Store, TestHelpers}
 
   setup do
@@ -94,29 +96,185 @@ defmodule CrowdControl.ReaperTest do
 
     test "stored + not live -> prunes the stale record" do
       ctl = start_supervised!({Mock, events: []})
-      store_record("k-stale")
+      store_record("k-stale", handle: handle(ctl, "k-stale"))
       Mock.set_live(ctl, [])
 
       reaper = start_mock_reaper(ctl)
 
       assert %{reattached: 0, destroyed: 0, pruned: 1, skipped: 0} = Reaper.sweep(reaper)
       assert :error = Store.get("k-stale")
-      assert Mock.destroy_count(ctl) == 0
+      assert Mock.destroyed(ctl) == ["k-stale"]
     end
 
     test "handles all three branches in one sweep" do
       ctl = start_supervised!({Mock, events: []})
 
       store_record("k-both")
-      store_record("k-only-stored")
+      store_record("k-only-stored", handle: handle(ctl, "k-only-stored"))
       Mock.set_live(ctl, [handle(ctl, "k-both"), handle(ctl, "k-only-live")])
 
       reaper = start_mock_reaper(ctl)
 
       assert %{reattached: 1, destroyed: 1, pruned: 1, skipped: 0} = Reaper.sweep(reaper)
-      assert Mock.destroyed(ctl) == ["k-only-live"]
+      assert Enum.sort(Mock.destroyed(ctl)) == ["k-only-live", "k-only-stored"]
       assert :error = Store.get("k-only-stored")
       assert {:ok, _} = Store.get("k-both")
+    end
+  end
+
+  defmodule LiveProvider do
+    @behaviour CrowdControl.Provider
+    def acquire(_opts), do: raise("must not provision on recovery")
+    def list_live(opts), do: {:ok, Keyword.fetch!(opts, :live)}
+
+    def reconnect(handle) do
+      send(handle.test, {:reconnected, handle.session_key})
+      adapter = fn req -> {req, Req.Response.new(status: 200, body: "")} end
+
+      {:ok, handle,
+       %CrowdControl.Provider.Endpoint{
+         base_url: "http://sandbox.test",
+         token: "test",
+         req_options: [adapter: adapter]
+       }}
+    end
+
+    def release(handle) do
+      send(handle.test, {:released, handle.session_key})
+      :ok
+    end
+  end
+
+  describe "inventory-scoped reconciliation" do
+    defp sandbox_record(key, provider, handle, owner) do
+      store_record(key,
+        backend: Sandboxd,
+        owner: owner,
+        handle: %Sandboxd{
+          session_key: key,
+          owner: owner,
+          provider: provider,
+          provider_handle: handle
+        }
+      )
+    end
+
+    defp empty_docker(host, owner) do
+      test = self()
+
+      adapter = fn req ->
+        send(test, {:daemon, req.method, req.url.path})
+        body = if req.method == :get, do: [], else: ""
+        {req, Req.Response.new(status: 200, body: body)}
+      end
+
+      {Sandboxd,
+       provider: {Provider.Docker, docker_host: host, req_adapter: adapter}, owner: owner}
+    end
+
+    test "a changed Docker default cannot grant the new daemon authority over an old sandbox",
+         %{owner: owner} do
+      previous = Application.fetch_env(:crowd_control, :docker_host)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:crowd_control, :docker_host, value)
+          :error -> Application.delete_env(:crowd_control, :docker_host)
+        end
+      end)
+
+      Application.put_env(:crowd_control, :docker_host, "http://original-daemon")
+      test = self()
+
+      listing = fn req ->
+        labels = %{"crowd_control.owner" => owner, "crowd_control.session" => "pinned"}
+        body = [%{"Id" => "container", "Labels" => labels}]
+        {req, Req.Response.new(status: 200, body: body)}
+      end
+
+      assert {:ok, [live]} =
+               Sandboxd.list_live(owner: owner, provider: {Provider.Docker, req_adapter: listing})
+
+      stored = Sandboxd.scrub(live)
+      refute :erlang.term_to_binary(stored) =~ "http://original-daemon"
+      store_record("pinned", backend: Sandboxd, owner: owner, handle: stored)
+
+      empty = fn req ->
+        send(test, {req.method, req.url.host})
+        {req, Req.Response.new(status: 200, body: [])}
+      end
+
+      spec = {Sandboxd, owner: owner, provider: {Provider.Docker, req_adapter: empty}}
+      reaper = start_reaper(backends: [spec], supervisor: start_sup())
+
+      Application.put_env(:crowd_control, :docker_host, "http://replacement-daemon")
+      assert %{pruned: 0} = Reaper.sweep(reaper)
+      assert_received {:get, "replacement-daemon"}
+      refute_received {:delete, _}
+      assert {:ok, _} = Store.get("pinned")
+
+      Application.put_env(:crowd_control, :docker_host, "http://original-daemon")
+      assert %{pruned: 1} = Reaper.sweep(reaper)
+      assert_received {:delete, "original-daemon"}
+      assert Store.get("pinned") == :error
+    end
+
+    test "an empty Docker listing prunes only its own record; a sibling provider can still recover",
+         %{owner: owner} do
+      docker = empty_docker("http://daemon-a", owner)
+      {_module, opts} = docker
+      {_provider, provider_opts} = Provider.resolve(opts)
+
+      # Pre-upgrade handle: its explicit daemon is evidence even without a fingerprint.
+      stale = %Provider.Docker{
+        container_id: "stopped",
+        session_key: "stale",
+        owner: owner,
+        config: provider_opts
+      }
+
+      sandbox_record("stale", Provider.Docker, Map.delete(stale, :daemon_id), owner)
+
+      sibling = %{session_key: "recoverable", owner: owner, test: self()}
+      sandbox_record("recoverable", LiveProvider, sibling, owner)
+      store_record("unattributable", backend: Sandboxd, handle: %{session_key: "unattributable"})
+
+      # With no recorded daemon and no live key, absence is not evidence.
+      legacy = %{stale | session_key: "implicit", config: []}
+      sandbox_record("implicit", Provider.Docker, Map.delete(legacy, :daemon_id), owner)
+      foreign = %{stale | session_key: "remote", config: [docker_host: "http://daemon-b"]}
+      sandbox_record("remote", Provider.Docker, foreign, owner)
+
+      first = start_reaper(backends: [docker], supervisor: start_sup())
+      assert %{destroyed: 0, pruned: 1, skipped: 0} = Reaper.sweep(first)
+      assert_received {:daemon, :delete, "/containers/stopped"}
+      refute_received {:released, _}
+      assert Store.get("stale") == :error
+
+      for key <- ~w(recoverable unattributable implicit remote) do
+        assert {:ok, _} = Store.get(key)
+      end
+
+      other = {Sandboxd, provider: {LiveProvider, live: [sibling]}, owner: owner}
+      reaper = start_reaper(backends: [docker, other], supervisor: start_sup())
+      assert %{reattached: 1, destroyed: 0, pruned: 0} = Reaper.sweep(reaper)
+      assert_received {:reconnected, "recoverable"}
+      refute_received {:released, _}
+    end
+
+    test "duplicate live keys within and across listings are neither attached nor destroyed",
+         %{owner: owner} do
+      a = start_supervised!({Mock, []})
+      b = start_supervised!({Mock, []})
+      store_record("overlap", handle: handle(a, "overlap"), owner: owner)
+      Mock.set_live(a, [handle(a, "overlap"), handle(a, "duplicate"), handle(a, "duplicate")])
+      Mock.set_live(b, [handle(b, "overlap")])
+
+      reaper = start_reaper(backends: [{Mock, mock: a}, {Mock, mock: b}], supervisor: start_sup())
+      assert %{reattached: 0, pruned: 0, destroyed: 0} = Reaper.sweep(reaper)
+      assert Mock.destroyed(a) == []
+      assert Mock.destroyed(b) == []
+      assert {:ok, _} = Store.get("overlap")
     end
   end
 

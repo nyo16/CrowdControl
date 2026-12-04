@@ -153,6 +153,7 @@ defmodule CrowdControl.Backend.Docker do
   @default_max_inflight 4 * 1024 * 1024
   defstruct [
     :container_id,
+    :daemon_id,
     :image,
     :tee_path,
     :fifo_path,
@@ -163,6 +164,7 @@ defmodule CrowdControl.Backend.Docker do
 
   @type t :: %__MODULE__{
           container_id: String.t() | nil,
+          daemon_id: binary() | nil,
           image: String.t() | nil,
           tee_path: String.t(),
           fifo_path: String.t(),
@@ -179,10 +181,13 @@ defmodule CrowdControl.Backend.Docker do
 
   @impl true
   def provision(opts) do
+    opts = API.pin_host(opts)
+
     with :ok <- ensure_req!(),
          :ok <- validate_network!(opts),
          {:ok, image} <- fetch_image(opts) do
       handle = %__MODULE__{
+        daemon_id: API.daemon_id(opts),
         image: image,
         tee_path: opts[:tee_path] || @default_tee,
         fifo_path: opts[:fifo_path] || @default_fifo,
@@ -807,7 +812,7 @@ defmodule CrowdControl.Backend.Docker do
     # :api_key and :session_token. Store records can be written to disk and
     # outlive the VM, and reattaching needs none of this -- the container
     # already holds whatever environment it was started with.
-    %{handle | config: CrowdControl.Store.scrub_opts(handle.config)}
+    %{handle | config: API.scrub_config(handle.config)}
   end
 
   @impl true
@@ -843,6 +848,9 @@ defmodule CrowdControl.Backend.Docker do
     end
   end
 
+  @impl true
+  def list_inventory(opts), do: API.list_inventory(__MODULE__, opts)
+
   defp sandboxd?(%{"Labels" => %{"crowd_control.agent" => "sandboxd"}}), do: true
   defp sandboxd?(_container), do: false
 
@@ -850,6 +858,7 @@ defmodule CrowdControl.Backend.Docker do
     labels = Map.get(container, "Labels") || %{}
 
     %__MODULE__{
+      daemon_id: API.daemon_id(opts),
       container_id: container["Id"],
       image: container["Image"],
       tee_path: opts[:tee_path] || @default_tee,

@@ -128,6 +128,24 @@ defmodule CrowdControl.Backend do
   """
   @callback list_live(opts :: keyword()) :: {:ok, [handle()]} | {:error, term()}
 
+  @type inventory_matcher :: (handle() -> {:ok, handle()} | :skip | :live_only)
+
+  @doc """
+  List live handles and return a matcher bound to the **same** inventory.
+
+  The matcher accepts a persisted handle. Return `{:ok, handle}` only if this
+  listing covers its original target; the returned handle must address that
+  target for teardown. It may use current credentials and is never persisted.
+  Return `:skip` for a different inventory, or `:live_only` to allow recovery
+  on an unambiguous owned live key without allowing stale pruning.
+
+  Resolve mutable connection defaults once, before listing. Persist stable,
+  non-secret target identity at provision time, rather than inferring a legacy
+  handle's original target from today's defaults. Backends without this
+  callback use `c:list_live/1` with `:live_only` matching.
+  """
+  @callback list_inventory(keyword()) :: {:ok, [handle()], inventory_matcher()} | {:error, term()}
+
   @doc """
   Re-establish control of a sandbox that outlived its session.
 
@@ -153,7 +171,18 @@ defmodule CrowdControl.Backend do
   """
   @callback scrub(handle()) :: handle()
 
-  @optional_callbacks push_workspace: 2, pull_artifacts: 2, scrub: 1
+  @optional_callbacks push_workspace: 2, pull_artifacts: 2, scrub: 1, list_inventory: 1
+
+  @doc false
+  def list_inventory(module, opts) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :list_inventory, 1) do
+      module.list_inventory(opts)
+    else
+      with {:ok, live} <- module.list_live(opts), do: {:ok, live, &live_only/1}
+    end
+  end
+
+  defp live_only(_handle), do: :live_only
 
   @doc """
   Scrub `handle` via the backend's `c:scrub/1`, if it defines one.

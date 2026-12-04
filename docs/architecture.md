@@ -110,7 +110,7 @@ handshake frames written immediately after exec, `encode_prompt/3` frames one us
 The normalization is the point. A subscriber written against Claude Code works unchanged against omp:
 the session id still arrives as `{:system_init, %{"session_id" => id}}` and the end of a turn still
 arrives as `{:result, subtype, map}`. `CrowdControl.Agent.ClaudeCode` covers Claude Code's
-`--output-format stream-json`, also spoken by `open-code`; `CrowdControl.Agent.Omp` covers omp's
+`--output-format stream-json`; `CrowdControl.Agent.Omp` covers omp's
 `--mode rpc` newline-delimited JSON-RPC.
 
 What an agent is forbidden to know: where the CLI runs. It builds argv and frames bytes; it never

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2 — 2026-12-03
+
+- Remote session recovery records no longer retain OAuth tokens or custom-provider API keys. If you used these options with persistent storage on an earlier release, rotate the affected credentials and secure old copies and backups.
+- Recovery no longer treats a sandbox missing from a different provider’s inventory as stale.
+- Clarify installation prerequisites and CLI compatibility: the built-in adapters drive Claude Code and omp, not upstream OpenCode. The streaming example no longer redefines Elixir’s `Stream` module.
+
 ## 0.5.1 — 2026-12-03
 
 - Repeated subscriptions still replay history but no longer multiply live deliveries.

@@ -35,7 +35,7 @@ defmodule CrowdControl.Session do
   adapter's `build_command/1`, e.g. `CrowdControl.CLI.build_command/1`):
 
     * `:agent` - `CrowdControl.Agent` adapter selecting the CLI dialect:
-      `:claude` (default), `:open_code`, `:omp`, or a module. Inferred from
+      `:claude` (default), `:omp`, or an adapter module. Inferred from
       `:executable` when omitted.
     * `:backend` - `CrowdControl.Backend` implementation, either a module or a
       `{module, config}` tuple whose config is merged into these opts. Defaults
@@ -574,9 +574,14 @@ defmodule CrowdControl.Session do
     # The previous session could have advanced the cursor, or stopped cleanly,
     # since the sweep listed records. Read only after claiming the key.
     case Store.get(key) do
-      {:ok, record} -> init({:reattach, %{record | handle: live_handle}})
-      :error when is_nil(supplied_record) -> :ignore
-      :error -> init({:reattach, supplied_record})
+      {:ok, record} ->
+        init({:reattach, %{record | handle: live_handle}})
+
+      :error when is_nil(supplied_record) ->
+        :ignore
+
+      :error ->
+        init({:reattach, %{supplied_record | opts: Store.scrub_opts(supplied_record.opts)}})
     end
   end
 
@@ -606,9 +611,7 @@ defmodule CrowdControl.Session do
         owner: record.owner,
         session_id: record.session_id,
         persist?: Backend.reattachable?(backend),
-        # Scrubbed again so a record written before the scrub recursed into
-        # `backend:` loses its nested credentials on the next write.
-        opts: Store.scrub_opts(record.opts),
+        opts: record.opts,
         agent_opts: merged,
         timeout: Keyword.get(record.opts, :timeout, @default_timeout),
         max_prompt_size: Keyword.get(record.opts, :max_prompt_size),

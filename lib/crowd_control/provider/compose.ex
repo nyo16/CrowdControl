@@ -362,6 +362,7 @@ defmodule CrowdControl.Provider.Compose do
 
   defstruct [
     :project,
+    :daemon_id,
     :session_key,
     :owner,
     :created_at,
@@ -384,6 +385,7 @@ defmodule CrowdControl.Provider.Compose do
 
   @type t :: %__MODULE__{
           project: String.t() | nil,
+          daemon_id: binary() | nil,
           session_key: String.t() | nil,
           owner: String.t() | nil,
           created_at: integer() | nil,
@@ -405,6 +407,8 @@ defmodule CrowdControl.Provider.Compose do
 
   @impl true
   def acquire(opts) do
+    opts = API.pin_host(opts)
+
     # Every gate runs before a single byte reaches the daemon, k8s-style. A
     # stack is N resources, and discovering an invalid service spec after four
     # of them exist means rolling back four resources to report a typo. The
@@ -431,6 +435,7 @@ defmodule CrowdControl.Provider.Compose do
       warn_placement(services)
 
       handle = %__MODULE__{
+        daemon_id: API.daemon_id(opts),
         project: project,
         session_key: session_key,
         owner: opts[:owner] || Store.owner_id(),
@@ -1281,6 +1286,9 @@ defmodule CrowdControl.Provider.Compose do
     end
   end
 
+  @impl true
+  def list_inventory(opts), do: API.list_inventory(__MODULE__, opts)
+
   # One handle per *stack*, so `CrowdControl.Reaper` reaps stacks rather than
   # picking containers off one at a time and leaving a half-torn-down stack
   # behind. Grouped by session, not by compose project: the session key is what
@@ -1297,6 +1305,7 @@ defmodule CrowdControl.Provider.Compose do
     project = first[@project_label] || project_name(session)
 
     %__MODULE__{
+      daemon_id: API.daemon_id(opts),
       project: project,
       session_key: session,
       owner: first["crowd_control.owner"] || owner,
@@ -1346,7 +1355,7 @@ defmodule CrowdControl.Provider.Compose do
     # records are written to disk and outlive the VM, and reconnecting needs
     # none of it: every container already holds the environment it was started
     # with.
-    %{handle | config: Store.scrub_opts(handle.config)}
+    %{handle | config: API.scrub_config(handle.config)}
   end
 
   # --- validation gates ---

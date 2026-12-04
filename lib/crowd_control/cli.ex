@@ -1,6 +1,6 @@
 defmodule CrowdControl.CLI do
   @moduledoc """
-  Builds CLI commands for Claude Code and Open Code executables.
+  Builds CLI commands for Claude Code and executables compatible with its CLI.
 
   Sanitizes path-like options and environment variable keys/values to
   prevent shell injection and confused-deputy file reads.
