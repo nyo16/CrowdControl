@@ -1,13 +1,13 @@
 # Compatibility and adapter stability
 
-CrowdControl is on the 0.5 release line. A `/v1` URL identifies the sandbox
+CrowdControl is on the 0.6 release line. A `/v1` URL identifies the sandbox
 HTTP protocol, not a 1.0 release of the Elixir library. The criteria below are
 what a 1.0 compatibility commitment would require, not a promise that every
 combination of library, adapter, CLI and daemon works today.
 
 ## Choosing versions today
 
-- For the current patch line use `{:crowd_control, "~> 0.5.2"}`. Keep the
+- For the current patch line use `{:crowd_control, "~> 0.6.0"}`. Keep the
   application's lockfile. Before changing minor versions, read the
   [changelog](../CHANGELOG.md) and the [store upgrade instructions](operations.md#upgrading-existing-stores).
   The [security support policy](../SECURITY.md#supported-versions) is separate.

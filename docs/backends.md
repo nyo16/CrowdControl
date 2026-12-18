@@ -639,7 +639,7 @@ spot VM per sandbox, end to end. It is **billable** and guarded by an explicit
 | Option | Default | Notes |
 |--------|---------|-------|
 | `:project`, `:zone`, `:token_provider` | — | Or a ready `%GcpCompute.Config{}` as `:gce_config` |
-| `:sandboxd_url` | — | **Required.** Agent tarball, published under the `sandboxd-v*` release channel: `https://github.com/nyo16/CrowdControl/releases/download/sandboxd-v0.2.0/sandboxd-linux-amd64.tar.gz`. Any URL the VM can reach over plain HTTPS works — a GCS object or your own mirror is fine |
+| `:sandboxd_url` | — | **Required.** HTTPS URL of the agent tarball for the VM's architecture. For example, `https://github.com/nyo16/CrowdControl/releases/download/v0.6.0/sandboxd-linux-amd64.tar.gz` for Linux amd64. |
 | `:sandboxd_sha256` | — | **Required and never skipped.** The VM fetches the tarball with no credential, so the checksum is the only thing that makes an untrusted source safe. A `.sha256` sidecar ships with every release |
 | `:bootstrap_script` | unset | Shell run as root before the agent installs |
 | `:machine_type`, `:source_image`, `:disk_size_gb`, `:network`, `:subnetwork`, `:tags`, `:service_account`, `:scopes` | — | Instance shape, passed through to `GcpCompute.Instance.spec/1` |
