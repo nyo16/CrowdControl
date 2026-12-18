@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- Built-in recovery records no longer retain launch configuration such as
+  loaded kubeconfigs and GCE token providers. **Rotate affected credentials
+  and protect backups** when [upgrading existing stores](docs/operations.md#upgrading-existing-stores).
+  DETS no longer changes permissions on existing parent directories.
+- Provisioning rolls back only resources acquired by the current attempt.
+  The reaper rechecks ownership before teardown and retries recorded cleanup
+  failures without reattaching those sessions.
+- `sandboxd` prevents a second launch after restart and reports capture errors.
+  Upgrade the daemon before using `:max_stream_bytes` with this backend.
+  A lost connection no longer implies the remote command has stopped.
+- Local and Docker readers limit outstanding output. A transient Kubernetes
+  status failure no longer signals end of output.
+- Initial prompts are validated before provisioning and failed writes are
+  reported. Concurrent collectors no longer consume one another's results.
+- Fleet sessions provision concurrently and wait for the whole batch before
+  sending initial prompts. Set `:start_timeout` per session and `:round_timeout`
+  on `run_many/3` independently of the turn timeout.
+
 ## 0.5.2 — 2026-12-03
 
 - Remote session recovery records no longer retain OAuth tokens or custom-provider API keys. If you used these options with persistent storage on an earlier release, rotate the affected credentials and secure old copies and backups.
