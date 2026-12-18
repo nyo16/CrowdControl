@@ -32,6 +32,8 @@ defmodule CrowdControl.Agent do
   `CrowdControl.Agent.ClaudeCode`.
   """
 
+  alias CrowdControl.Agent.ClaudeCode
+
   @type env :: %{optional(String.t()) => String.t()}
 
   @doc """
@@ -135,7 +137,104 @@ defmodule CrowdControl.Agent do
   """
   @callback reattach_frames(keyword()) :: [binary()]
 
-  @optional_callbacks sandbox_files: 1, capabilities: 0, encode_control: 2, reattach_frames: 1
+  @doc """
+  Keys consumed by the adapter, for routing flat and backend-nested options.
+  Optional: legacy adapters continue to receive unclassified options.
+  """
+  @callback option_keys() :: [atom()]
+
+  @doc """
+  Meaning of `total_cost_usd` on results. Defaults to a cumulative process
+  total. A `:per_turn` adapter reports each prompt's own cost in turn order.
+  """
+  @callback cost_mode() :: :cumulative | :per_turn
+
+  @doc """
+  Validate a local executable before launch or a decoded system-init frame.
+  Optional. Remote executables are never probed on the host.
+  """
+  @callback check_version({:local, String.t(), env()} | {:init, map()}, keyword()) ::
+              :ok | {:error, term()}
+
+  @doc """
+  The request id to await for a written init or reattach frame, or `nil`.
+  Defaults to stream-json for `:control` adapters and no tracking otherwise.
+  """
+  @callback handshake_id(binary()) :: String.t() | nil
+
+  @doc """
+  Pending permission requests in a successful reattach response envelope.
+  `nil` retains the checkpoint; an empty list clears it. Defaults to stream-json.
+  """
+  @callback pending_permissions(map()) :: [{String.t(), map()}] | nil
+
+  @doc """
+  Map the hook ids an adapter registers to their MFA callbacks. A `:control`
+  adapter without this callback uses stream-json's hook map convention.
+  """
+  @callback hook_callbacks(keyword()) :: %{String.t() => term()}
+
+  @optional_callbacks sandbox_files: 1,
+                      capabilities: 0,
+                      encode_control: 2,
+                      reattach_frames: 1,
+                      option_keys: 0,
+                      cost_mode: 0,
+                      check_version: 2,
+                      handshake_id: 1,
+                      pending_permissions: 1,
+                      hook_callbacks: 1
+
+  @doc false
+  def option_keys(module) do
+    if exports?(module, :option_keys, 0), do: module.option_keys(), else: :all
+  end
+
+  @doc false
+  def cost_mode(module) do
+    if exports?(module, :cost_mode, 0), do: module.cost_mode(), else: :cumulative
+  end
+
+  @doc false
+  def preflight(module, CrowdControl.Backend.Local, executable, env, opts, backend_opts) do
+    check_version(
+      module,
+      {:local, executable, env},
+      Keyword.merge(opts, Keyword.take(backend_opts, [:release_env]))
+    )
+  end
+
+  def preflight(_module, _backend, _executable, _env, _opts, _backend_opts), do: :ok
+
+  @doc false
+  def check_version(module, source, opts) do
+    if exports?(module, :check_version, 2), do: module.check_version(source, opts), else: :ok
+  end
+
+  @doc false
+  def handshake_id(module, frame) do
+    cond do
+      exports?(module, :handshake_id, 1) -> module.handshake_id(frame)
+      capable?(module, :control) -> ClaudeCode.handshake_id(frame)
+      true -> nil
+    end
+  end
+
+  @doc false
+  def pending_permissions(module, envelope) do
+    if exports?(module, :pending_permissions, 1),
+      do: module.pending_permissions(envelope),
+      else: ClaudeCode.pending_permissions(envelope)
+  end
+
+  @doc false
+  def hook_callbacks(module, opts) do
+    cond do
+      exports?(module, :hook_callbacks, 1) -> module.hook_callbacks(opts)
+      is_map(opts[:hooks]) -> ClaudeCode.hook_callbacks(opts)
+      true -> %{}
+    end
+  end
 
   @doc """
   The sandbox files `module` needs, or `[]` when it declares none.

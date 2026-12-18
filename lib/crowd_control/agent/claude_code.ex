@@ -105,6 +105,40 @@ defmodule CrowdControl.Agent.ClaudeCode do
   @init_request_id "cc_init"
 
   @impl true
+  def option_keys do
+    ~w(executable model system_prompt allowed_tools disallowed_tools append_system_prompt
+       max_turns effort fallback_model json_schema permission_mode permission_prompt_tool
+       permission_prompts max_budget_usd session_id resume add_dir setting_sources mcp_config
+       agents plugin_dir continue exclude_dynamic_system_prompt_sections include_partial_messages
+       no_session_persistence strict_mcp_config bare extra_args fork_session settings_file
+       settings_json settings api_key api_url env oauth_token auth_token hermetic can_use_tool
+       hooks sdk_mcp_servers)a
+  end
+
+  @impl true
+  def check_version(source, opts) do
+    if control?(opts), do: __MODULE__.Version.check(source, opts), else: :ok
+  end
+
+  @impl true
+  def handshake_id(frame) do
+    case JSON.decode(IO.iodata_to_binary(frame)) do
+      {:ok, %{"type" => "control_request", "request_id" => id}} when is_binary(id) -> id
+      _other -> nil
+    end
+  end
+
+  @impl true
+  def pending_permissions(%{"pending_permission_requests" => frames}) when is_list(frames) do
+    for frame <- frames,
+        is_map(frame),
+        {:control_request, id, "can_use_tool", request} <- [CrowdControl.Protocol.classify(frame)],
+        do: {id, request}
+  end
+
+  def pending_permissions(_envelope), do: nil
+
+  @impl true
   def build_command(opts \\ []) do
     opts
     |> put_hermetic()
@@ -224,6 +258,7 @@ defmodule CrowdControl.Agent.ClaudeCode do
       ...> )
       %{"hook_PreToolUse_0_0" => {M, :f, []}}
   """
+  @impl true
   @spec hook_callbacks(keyword()) :: %{String.t() => term()}
   def hook_callbacks(opts) do
     for {event, matchers} <- hook_events(opts),

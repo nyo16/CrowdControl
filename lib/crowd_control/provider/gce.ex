@@ -549,7 +549,9 @@ defmodule CrowdControl.Provider.Gce do
   end
 
   defp session_ttl(opts) do
-    case opts[:timeout] do
+    # Sessions supply the turn deadline separately from transport timeouts.
+    # Direct provider calls retain their original :timeout convention.
+    case Keyword.get(opts, :session_timeout, opts[:timeout]) do
       ms when is_integer(ms) and ms > 0 -> div(ms, 1000)
       _ -> @default_session_ttl
     end

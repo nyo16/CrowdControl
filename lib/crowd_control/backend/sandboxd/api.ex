@@ -313,23 +313,9 @@ defmodule CrowdControl.Backend.Sandboxd.API do
   """
   @spec safe_path(Path.t()) :: {:ok, String.t()} | {:error, term()}
   def safe_path(path) when is_binary(path) do
-    segments = path |> String.split("/") |> Enum.reject(&(&1 == ""))
-
-    cond do
-      not String.starts_with?(path, "/") ->
-        {:error, {:sandboxd, {:bad_path, "must be absolute"}}}
-
-      segments == [] ->
-        {:error, {:sandboxd, {:bad_path, "must not be empty"}}}
-
-      Enum.any?(segments, &(&1 in [".", ".."])) ->
-        {:error, {:sandboxd, {:bad_path, "must not contain . or .. segments"}}}
-
-      String.contains?(path, "\0") ->
-        {:error, {:sandboxd, {:bad_path, "must not contain null bytes"}}}
-
-      true ->
-        {:ok, "/" <> Enum.join(segments, "/")}
+    case CrowdControl.SandboxPath.normalize(path) do
+      {:ok, _} = ok -> ok
+      {:error, why} -> {:error, {:sandboxd, {:bad_path, why}}}
     end
   end
 

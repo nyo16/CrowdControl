@@ -24,6 +24,10 @@ defmodule CrowdControl.Session do
   ascending, under `"turns"`. Without an echo (omp, an interrupted turn) the
   result is stamped with the newest prompt written and has no `"turns"`.
 
+  `"total_cost_usd"` retains the adapter's original meaning. Once an adapter
+  reports a price, `"session_cost_usd"` carries the running session spend in
+  USD, including for agents like omp that report one turn at a time.
+
   Control frames are the session's business, not the subscribers': answers to
   the session's own requests, `keep_alive` heartbeats and incoming control
   requests are not broadcast. Subscribers see a control request only when its
@@ -38,7 +42,9 @@ defmodule CrowdControl.Session do
       `:claude` (default), `:omp`, or an adapter module. Inferred from
       `:executable` when omitted.
     * `:backend` - `CrowdControl.Backend` implementation, either a module or a
-      `{module, config}` tuple whose config is merged into these opts. Defaults
+      `{module, config}` tuple. Nested agent and control options override
+      outer ones. The outer `:timeout` is only the session deadline; set
+      backend and provider timeouts inside their respective tuples. Defaults
       to `CrowdControl.Backend.Local`. What a reattachable backend persists is
       scrubbed by `CrowdControl.Store.scrub_opts/1`: credentials, service `:env`
       and `:files` are dropped at every level, including inside this tuple.
@@ -187,7 +193,6 @@ defmodule CrowdControl.Session do
     Agent,
     Backend,
     Cleanup,
-    CLI,
     Protocol,
     RateLimit,
     Result,
@@ -196,8 +201,7 @@ defmodule CrowdControl.Session do
     Telemetry
   }
 
-  alias CrowdControl.Backend.Shell
-  alias CrowdControl.Session.{Collectors, Control}
+  alias CrowdControl.Session.{Collectors, Control, Cost, Options}
 
   @default_timeout 300_000
   # 1 MiB, matching the `maxFrameBytes` omp advertises in its ready frame. A
@@ -211,23 +215,9 @@ defmodule CrowdControl.Session do
   # How long a reattached session waits for its `initialize` reply before it
   # falls back to the permission requests it persisted.
   @reattach_reply_timeout 60_000
-  @version_check_timeout 10_000
   # How far back an echoed uuid is looked up when it matches no open turn;
   # Claude Code caps a result's `user_message_uuids` at 64.
   @late_turns 64
-
-  # Control opts a reattached session needs at top level of its record; see
-  # persisted_opts/2.
-  @control_opts [
-    :can_use_tool,
-    :hooks,
-    :sdk_mcp_servers,
-    :on_control_request,
-    :permission_timeout,
-    :interrupt_grace,
-    :max_pending_control,
-    :reattach_reply_timeout
-  ]
 
   defstruct [
     :agent,
@@ -238,10 +228,7 @@ defmodule CrowdControl.Session do
     :store_key,
     :owner,
     :opts,
-    # The backend-merged option list. `:opts` is what gets persisted and
-    # re-derived from; `:agent_opts` is what the adapter's framing callbacks
-    # see, so an option written inside a `{Backend, config}` tuple reaches
-    # them the same way it already reaches build_command/1.
+    # The same adapter view is used for command building and framing.
     :agent_opts,
     :timeout,
     :timeout_ref,
@@ -254,8 +241,7 @@ defmodule CrowdControl.Session do
     :started_at,
     # Set by a line that ends the session (a too-old CLI); consume_lines stops.
     :fatal,
-    # Total cost reported by the previous result, for the per-turn delta.
-    :last_cost_usd,
+    :cost,
     status: :starting,
     # nil while the CLI can accept another turn, then the outcome of teardown.
     cleanup_result: nil,
@@ -626,11 +612,8 @@ defmodule CrowdControl.Session do
 
     with {:ok, handle} <- backend.reattach(record.handle, cursor),
          {:ok, reader} <- backend.start_reader(handle, self(), cursor) do
-      agent = Agent.resolve(record.opts)
-      # The record holds the scrubbed opts, `backend: {mod, config}` tuple
-      # included, so merging them again yields what init/1 ran with, minus the
-      # credentials. Control opts given inside the tuple live there too.
-      {_backend, merged} = Backend.resolve(record.opts)
+      resolved = Options.restore(record.opts)
+      agent = resolved.agent
 
       state = %__MODULE__{
         agent: agent,
@@ -642,12 +625,13 @@ defmodule CrowdControl.Session do
         session_id: record.session_id,
         persist?: Backend.reattachable?(backend),
         opts: record.opts,
-        agent_opts: merged,
-        timeout: Keyword.get(record.opts, :timeout, @default_timeout),
-        max_prompt_size: Keyword.get(record.opts, :max_prompt_size),
-        max_line_bytes: bound_opt!(record.opts, :max_line_bytes, @default_max_line_bytes),
-        max_stream_bytes: Keyword.get(record.opts, :max_stream_bytes),
-        max_messages: bound_opt!(record.opts, :max_messages, @default_max_messages),
+        agent_opts: resolved.agent_opts,
+        cost: get_in(record, [:control, :cost]),
+        timeout: Keyword.get(resolved.session, :timeout, @default_timeout),
+        max_prompt_size: Keyword.get(resolved.session, :max_prompt_size),
+        max_line_bytes: bound_opt!(resolved.session, :max_line_bytes, @default_max_line_bytes),
+        max_stream_bytes: Keyword.get(resolved.session, :max_stream_bytes),
+        max_messages: bound_opt!(resolved.session, :max_messages, @default_max_messages),
         # The cursor is seeded here, in the state init/1 returns, which is
         # necessarily before any {:stdout_data, _} cast is processed -- the
         # GenServer does not touch its mailbox until init/1 has returned. So the
@@ -656,7 +640,8 @@ defmodule CrowdControl.Session do
         buffer: record.buffer,
         byte_offset: record.byte_offset,
         status: :running,
-        control: merged |> Control.new(agent) |> Control.restore(Map.get(record, :control))
+        control:
+          resolved.control |> Control.new(agent) |> Control.restore(Map.get(record, :control))
       }
 
       # :reattach_control runs before any stdout cast, so the `initialize` is
@@ -683,50 +668,42 @@ defmodule CrowdControl.Session do
     with {:ok, state} <- prepare_session(opts), do: start_turn(schedule_timeout(state), opts)
   end
 
-  defp prepare_session(opts) do
-    {backend, backend_opts} = Backend.resolve(opts)
-
-    # Minted before provisioning so the sandbox can be labelled with it. See
-    # CrowdControl.Store's "Two different ids" -- this is not the CLI's id.
+  defp prepare_session(public_opts) do
+    # Resolve identity once before provisioning, so the record and sandbox
+    # labels always agree (including an owner supplied in the backend tuple).
     store_key = Store.new_key()
+    resolved = Options.resolve(public_opts, store_key)
+
+    %{
+      session: opts,
+      backend: backend,
+      backend_opts: backend_opts,
+      agent: agent,
+      agent_opts: agent_opts
+    } = resolved
+
     persist? = Backend.reattachable?(backend)
 
     if persist? do
       {:ok, _} = Registry.register(CrowdControl.SessionRegistry, store_key, nil)
     end
 
-    backend_opts = Keyword.put(backend_opts, :session_key, store_key)
-
-    # This MUST be resolved the same way the backend resolves the owner it stamps
-    # onto the sandbox. If the record's owner and the sandbox's label can differ,
-    # the reaper sees live sandboxes with no matching record and destroys every
-    # one of them as an orphan.
-    owner = backend_opts[:owner] || Store.owner_id()
-    backend_opts = Keyword.put(backend_opts, :owner, owner)
-
-    agent = Agent.resolve(backend_opts)
-
-    # Pin the resolved module into the opts the store persists, so a reattached
-    # session cannot re-derive a *different* adapter from a backend config that
-    # is no longer in scope.
-    opts = Keyword.put(opts, :agent, agent)
-
-    {executable, args, env} = agent.build_command(backend_opts)
+    {executable, args, env} = agent.build_command(agent_opts)
 
     Logger.info(
       "Starting session: backend=#{inspect(backend)}, agent=#{inspect(agent)}, " <>
-        "executable=#{executable}, model=#{backend_opts[:model] || "default"}"
+        "executable=#{executable}, model=#{agent_opts[:model] || "default"}"
     )
 
     # Bounds and callbacks are validated before provisioning so that a bad
     # option raises without having created (and leaked) a sandbox first.
     max_line_bytes = bound_opt!(opts, :max_line_bytes, @default_max_line_bytes)
     max_messages = bound_opt!(opts, :max_messages, @default_max_messages)
-    control = Control.new(backend_opts, agent)
+    control = Control.new(resolved.control, agent)
     meta = %{store_key: store_key, agent: agent, backend: backend}
 
     with :ok <- validate_initial_prompt(opts),
-         :ok <- check_cli_version(backend, control, executable, env, backend_opts),
+         :ok <- Agent.preflight(agent, backend, executable, env, agent_opts, backend_opts),
          {:ok, handle, reader} <-
            start_backend(backend, backend_opts, executable, args, env, meta) do
       state = %__MODULE__{
@@ -735,10 +712,10 @@ defmodule CrowdControl.Session do
         backend_state: handle,
         reader: reader,
         store_key: store_key,
-        owner: owner,
+        owner: resolved.owner,
         persist?: persist?,
-        opts: persisted_opts(opts, backend_opts),
-        agent_opts: backend_opts,
+        opts: Options.persisted(public_opts, resolved),
+        agent_opts: agent_opts,
         timeout: Keyword.get(opts, :timeout, @default_timeout),
         max_prompt_size: Keyword.get(opts, :max_prompt_size),
         max_line_bytes: max_line_bytes,
@@ -751,17 +728,6 @@ defmodule CrowdControl.Session do
     else
       {:error, reason} -> {:stop, reason}
     end
-  end
-
-  # The opts a reattach starts from, computed once rather than per store write.
-  # Control opts may have come from inside `backend: {mod, config}`; they are
-  # lifted to the top level so the record names them wherever they were given
-  # (they are MFA-only, so plain data -- see Control.check_extra_args!/2).
-  # Then the whole list, tuple included, is scrubbed of credentials.
-  defp persisted_opts(opts, backend_opts) do
-    opts
-    |> Keyword.merge(Keyword.take(backend_opts, @control_opts))
-    |> Store.scrub_opts()
   end
 
   # A failed handshake is fatal, not something to discover via the inactivity
@@ -839,85 +805,6 @@ defmodule CrowdControl.Session do
     end
 
     {:error, reason}
-  end
-
-  # A local CLI can be asked its version before anything exists, so a too-old
-  # one fails the start instead of failing mid-session. Remote CLIs live in the
-  # sandbox image and are checked at `system/init` instead.
-  defp check_cli_version(Backend.Local, %Control{features?: true}, executable, env, opts) do
-    case local_cli_version(executable, probe_env(env, opts)) do
-      {:ok, have} ->
-        version_gate(have)
-
-      :unknown ->
-        Logger.warning("Could not read the Claude Code version; skipping the version gate")
-        :ok
-    end
-  end
-
-  defp check_cli_version(_backend, _control, _executable, _env, _opts), do: :ok
-
-  # The probe runs the same binary the session is about to spawn, so it gets
-  # the same release scrub `CrowdControl.Backend.Local` applies: `System.cmd/3`
-  # only adds to the inherited environment, so each scrubbed name is unset
-  # (`{name, nil}`) and the release-free `PATH` exported. An explicit `:env`
-  # entry still wins, as under Local. Anything but `release_env: :inherit`
-  # scrubs; Local refuses an unknown value at provision.
-  defp probe_env(env, opts) do
-    scrub =
-      case Keyword.get(opts, :release_env, :scrub) do
-        :inherit ->
-          %{}
-
-        _scrub ->
-          {unset, path} = Shell.release_scrub(System.get_env())
-          scrubbed = Map.new(unset, &{&1, nil})
-          if path, do: Map.put(scrubbed, "PATH", path), else: scrubbed
-      end
-
-    scrub |> Map.merge(env) |> Map.to_list()
-  end
-
-  # `:unknown` (no binary, no Claude Code banner, a hang) skips the gate: the
-  # spawn then fails, or system/init decides.
-  #
-  # sobelow_skip because `executable` is what the agent adapter's
-  # `build_command/1` resolved, the binary `start_backend/6` spawns next
-  # anyway, run with a literal `--version` and no shell: there is nothing to
-  # inject into, and CI.System flags any System.cmd/3 whose command is a variable.
-  # sobelow_skip ["CI.System"]
-  defp local_cli_version(executable, env) do
-    task =
-      Task.async(fn ->
-        try do
-          System.cmd(executable, ["--version"], stderr_to_stdout: true, env: env)
-        rescue
-          _ in [ErlangError, ArgumentError] -> :error
-        end
-      end)
-
-    with {:ok, {output, 0}} <-
-           Task.yield(task, @version_check_timeout) || Task.shutdown(task, :brutal_kill),
-         [_, have] <- Regex.run(~r/(\d+\.\d+\.\d+\S*)\s+\(Claude Code\)/, output) do
-      {:ok, have}
-    else
-      _ -> :unknown
-    end
-  end
-
-  defp version_gate(have) do
-    need = CLI.min_version()
-
-    case Version.parse(have) do
-      {:ok, version} ->
-        if Version.compare(version, need) == :lt,
-          do: {:error, {:cli_version, have, need}},
-          else: :ok
-
-      :error ->
-        Logger.warning("Unparsable Claude Code version #{inspect(have)}; skipping the gate")
-        :ok
-    end
   end
 
   @impl true
@@ -1111,11 +998,12 @@ defmodule CrowdControl.Session do
     {:noreply, state |> dispatch_received() |> settle()}
   end
 
-  def handle_continue(:reattach_control, %{control: control} = state) do
-    if control.features? or map_size(control.pending) > 0 do
+  def handle_continue(:reattach_control, state) do
+    state = write_reattach_frames(state)
+
+    if state.control.features? or map_size(state.control.pending) > 0 do
       state =
         state
-        |> write_reattach_frames()
         |> answer_unrecoverable()
         |> dispatch_received()
         |> settle()
@@ -1362,13 +1250,16 @@ defmodule CrowdControl.Session do
         # Both the handle and the opts are scrubbed of credentials before they
         # touch the store -- a record can outlive the VM on disk, and nothing
         # about reattaching needs an API key. `state.opts` was scrubbed once,
-        # by persisted_opts/2 (or came scrubbed from a record).
+        # by Options.persisted/2 (or came scrubbed from a record).
         handle: Backend.scrub(state.backend, state.backend_state),
         byte_offset: state.byte_offset,
         buffer: state.buffer,
         opts: state.opts,
         owner: state.owner,
-        control: state.control |> Control.to_store() |> Map.put(:turns, persisted_turns(state))
+        control:
+          state.control
+          |> Control.to_store()
+          |> Map.merge(%{turns: persisted_turns(state), cost: state.cost})
       )
     )
   end
@@ -1481,7 +1372,7 @@ defmodule CrowdControl.Session do
   end
 
   defp handle_message(state, {:system_init, %{"session_id" => sid} = frame} = msg) do
-    case init_version_gate(state, frame) do
+    case Agent.check_version(state.agent, {:init, frame}, state.agent_opts) do
       :ok ->
         state = accumulate(%{state | session_id: sid, status: :running}, msg)
         broadcast(state, msg)
@@ -1499,8 +1390,9 @@ defmodule CrowdControl.Session do
   # prompt written.
   defp handle_message(state, {:result, subtype, map}) do
     {state, map} = attribute(state, map)
+    {cost, map, turn_cost} = Cost.record(state.cost, Agent.cost_mode(state.agent), map)
     msg = {:result, subtype, map}
-    state = state |> clear_grace() |> end_turn() |> turn_stopped(msg)
+    state = %{state | cost: cost} |> clear_grace() |> end_turn() |> turn_stopped(msg, turn_cost)
     state = accumulate(%{state | status: :completed}, msg)
     broadcast(state, msg)
     state
@@ -1583,13 +1475,6 @@ defmodule CrowdControl.Session do
           do: turn
     end
   end
-
-  # Only a session using control features depends on the protocol floor.
-  defp init_version_gate(%{control: %{features?: true}}, %{"claude_code_version" => have})
-       when is_binary(have),
-       do: version_gate(have)
-
-  defp init_version_gate(_state, _init), do: :ok
 
   defp accumulate(%{max_messages: 0} = state, msg), do: remember_evicted(state, msg)
 
@@ -2168,17 +2053,9 @@ defmodule CrowdControl.Session do
   # Registers a written handshake frame's request id, so its reply is consumed
   # (and a rejection logged) rather than dropped unread.
   defp track_init_frame(state, frame) do
-    case control_request_id(frame) do
+    case Agent.handshake_id(state.agent, frame) do
       nil -> state
       id -> track_outbound(state, id, :init, :infinity)
-    end
-  end
-
-  # The id of a control request among an adapter's opaque handshake frames.
-  defp control_request_id(frame) do
-    case JSON.decode(IO.iodata_to_binary(frame)) do
-      {:ok, %{"type" => "control_request", "request_id" => id}} when is_binary(id) -> id
-      _other -> nil
     end
   end
 
@@ -2244,7 +2121,7 @@ defmodule CrowdControl.Session do
   # permission requests are not dispatched (see reconcile/3).
   defp write_reattach_frame(frame, state) do
     with :ok <- write_frame(state, frame),
-         id when is_binary(id) <- control_request_id(frame) do
+         id when is_binary(id) <- Agent.handshake_id(state.agent, frame) do
       timeout = Keyword.get(state.opts, :reattach_reply_timeout, @reattach_reply_timeout)
       state = track_outbound(state, id, :reattach, timeout)
       put_control(state, %{state.control | reconciling: true})
@@ -2287,19 +2164,18 @@ defmodule CrowdControl.Session do
     end
   end
 
-  # `pending_permission_requests` is the CLI's own pending set, so it decides
-  # which permission requests are still open: persisted ones it no longer lists
-  # were settled (or withdrawn) while we were down, and listed ones we never
-  # persisted arrived after the last write. Without the field (an older CLI, or
-  # an error) the persisted set stands.
-  defp reconcile(state, {:ok, _response}, %{"pending_permission_requests" => frames})
-       when is_list(frames) do
-    live =
-      for frame <- frames,
-          is_map(frame),
-          {:control_request, id, "can_use_tool", request} <- [Protocol.classify(frame)],
-          do: {id, request}
+  # An authoritative list replaces the checkpoint. A missing list or failed
+  # handshake leaves the persisted requests intact.
+  defp reconcile(state, {:ok, _response}, envelope) do
+    case Agent.pending_permissions(state.agent, envelope) do
+      nil -> finish_reconcile(state)
+      live -> reconcile_permissions(state, live)
+    end
+  end
 
+  defp reconcile(state, _result, _envelope), do: finish_reconcile(state)
+
+  defp reconcile_permissions(state, live) do
     live_ids = MapSet.new(live, &elem(&1, 0))
 
     settled =
@@ -2318,8 +2194,6 @@ defmodule CrowdControl.Session do
 
     finish_reconcile(state)
   end
-
-  defp reconcile(state, _result, _envelope), do: finish_reconcile(state)
 
   defp finish_reconcile(state), do: put_control(state, %{state.control | reconciling: false})
 
@@ -2577,18 +2451,7 @@ defmodule CrowdControl.Session do
     end
   end
 
-  # Claude Code's `total_cost_usd` is cumulative for the process, so a turn's
-  # own cost is the difference from the previous result.
-  defp turn_stopped(state, {:result, subtype, map} = msg) do
-    cost = Result.cost_usd(msg)
-
-    turn_cost =
-      if is_number(cost) and is_number(state.last_cost_usd) and cost >= state.last_cost_usd,
-        do: cost - state.last_cost_usd,
-        else: cost
-
-    state = %{state | last_cost_usd: cost || state.last_cost_usd}
-
+  defp turn_stopped(state, {:result, subtype, map} = msg, turn_cost) do
     case state.turn_span do
       nil ->
         state
@@ -2611,7 +2474,7 @@ defmodule CrowdControl.Session do
           Map.merge(meta(state), %{
             turn: map["turn"],
             turns: turns,
-            cost_usd: cost,
+            cost_usd: map["session_cost_usd"],
             turn_cost_usd: turn_cost,
             usage: Result.usage(map),
             subtype: subtype,

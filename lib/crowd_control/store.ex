@@ -105,6 +105,7 @@ defmodule CrowdControl.Store do
       permission request paused it
     * `:gate` — what the SDK tool gate has learnt (permission mode, granted
       tools, one-shot approvals)
+    * `:cost` — running session spend and the per-turn high-water mark
     * `:turns` — `%{prompt_seq, attributed}`: prompts written, and the newest
       one a result was attributed to. Absent from older records, which
       reattach at turn 0
@@ -114,6 +115,7 @@ defmodule CrowdControl.Store do
           required(:turn_deadline_at) => integer() | nil,
           required(:paused_remaining_ms) => non_neg_integer() | nil,
           optional(:gate) => map(),
+          optional(:cost) => CrowdControl.Session.Cost.t() | nil,
           optional(:turns) => %{prompt_seq: non_neg_integer(), attributed: non_neg_integer()}
         }
 

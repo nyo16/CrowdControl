@@ -10,7 +10,7 @@ defmodule CrowdControl do
   `CrowdControl.Agent.Omp` (omp) for the full list of session options.
   """
 
-  alias CrowdControl.{Backend, Fleet, RateLimit, Result, Retry, Session, Telemetry}
+  alias CrowdControl.{Backend, Fleet, RateLimit, Retry, Session, Telemetry}
   alias CrowdControl.Session.{Collectors, Control}
 
   defmodule Seen do
@@ -19,7 +19,7 @@ defmodule CrowdControl do
     # spend, the latest rate-limit report, and which sessions answered in the
     # current round.
 
-    alias CrowdControl.{RateLimit, Result}
+    alias CrowdControl.RateLimit
 
     defstruct [:tag, results: %{}, costs: %{}, rate_limits: %{}, answered: MapSet.new()]
 
@@ -29,24 +29,13 @@ defmodule CrowdControl do
 
     def new_round(seen), do: %{seen | answered: MapSet.new()}
 
-    # Claude Code's `total_cost_usd` is the CLI process's running total, so the
-    # highest seen is the session's spend, whatever order replays arrive in.
-    # omp's is that turn's own cost, so it is kept per turn and summed.
-    #
-    # Result lines can be forged from inside the sandbox, so a cost may only
-    # ever raise what is recorded: a negative one is ignored and every entry
-    # keeps its highest value. (A forged result can still stand in for the
-    # real one; SECURITY.md has what that leaves.)
-    def cost(seen, pid, {:result, _, map} = msg) do
-      case {Result.cost_usd(msg), map["agent"]} do
-        {usd, "omp"} when is_number(usd) and usd >= 0 -> raise_cost(seen, {pid, map["turn"]}, usd)
-        {usd, _cumulative} when is_number(usd) and usd >= 0 -> raise_cost(seen, pid, usd)
-        _absent_or_negative -> seen
-      end
-    end
+    # Session normalizes the adapter's prices before retention. Replays and
+    # out-of-order delivery must never double count or lower recorded spend.
+    def cost(seen, pid, {:result, _, %{"session_cost_usd" => usd}})
+        when is_number(usd) and usd >= 0,
+        do: %{seen | costs: Map.update(seen.costs, pid, usd, &max(&1, usd))}
 
-    defp raise_cost(seen, key, usd),
-      do: %{seen | costs: Map.update(seen.costs, key, usd, &max(&1, usd))}
+    def cost(seen, _pid, _msg), do: seen
 
     def rate_limit(seen, pid, msg) do
       case RateLimit.from_event(msg) do
