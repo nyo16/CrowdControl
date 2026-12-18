@@ -14,7 +14,7 @@ ARG SMOKESCREEN_COMMIT=336cb34495041ce3a33b8d489a2edcbf5f300913
 
 # Bases pinned by digest (multi-arch index), so a rebuild is reproducible;
 # refresh with `docker buildx imagetools inspect <tag>`.
-FROM golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62 AS build
+FROM golang:1.26@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f AS build
 
 ARG SMOKESCREEN_COMMIT
 
@@ -28,7 +28,7 @@ RUN git init -q . \
 
 RUN CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags='-s -w' -o /out/smokescreen .
 
-FROM busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+FROM busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
 
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/smokescreen /usr/local/bin/smokescreen

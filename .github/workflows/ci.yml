@@ -467,7 +467,11 @@ jobs:
 
       - name: Fetch deps
         working-directory: sandboxd
-        run: mix deps.get
+        run: mix deps.get --check-locked
+
+      - name: Audit sandboxd dependencies
+        working-directory: sandboxd
+        run: mix hex.audit
 
       - name: Compile with warnings as errors
         working-directory: sandboxd
