@@ -17,7 +17,7 @@ for [net_runner](https://hex.pm/packages/net_runner). Add the dependency to
 `deps/0` in `mix.exs`:
 
 ```elixir
-{:crowd_control, "~> 0.5.2"}
+{:crowd_control, "~> 0.6.0"}
 ```
 
 Install [Claude Code](https://docs.anthropic.com/en/docs/claude-code) on your

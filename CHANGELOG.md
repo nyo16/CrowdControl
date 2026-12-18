@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-18
 
 - Session results now report cumulative `session_cost_usd` alongside the
   adapter's original `total_cost_usd`. Fleet budgets and telemetry account for
@@ -15,8 +15,9 @@
 - Provisioning rolls back only resources acquired by the current attempt.
   The reaper rechecks ownership before teardown and retries recorded cleanup
   failures without reattaching those sessions.
-- `sandboxd` prevents a second launch after restart and reports capture errors.
-  Upgrade the daemon before using `:max_stream_bytes` with this backend.
+- `sandboxd` 0.3.0 prevents a second launch after restart and reports capture errors.
+  Install the [matching daemon](https://github.com/nyo16/CrowdControl/releases/tag/v0.6.0)
+  before using `:max_stream_bytes` with this backend.
   A lost connection no longer implies the remote command has stopped.
 - Local and Docker readers limit outstanding output. A transient Kubernetes
   status failure no longer signals end of output.

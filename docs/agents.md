@@ -21,7 +21,7 @@ To run the [quick start](../README.md), install `claude` on your `PATH` and [aut
 ```elixir
 def deps do
   [
-    {:crowd_control, "~> 0.5.2"}
+    {:crowd_control, "~> 0.6.0"}
   ]
 end
 ```
