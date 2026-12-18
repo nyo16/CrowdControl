@@ -7,7 +7,8 @@ defmodule Mix.Tasks.CrowdControl.ContractTest do
 
   @fake Path.expand("../../support/fake_contract_cli.sh", __DIR__)
   @fake_env ~w(FAKE_CONTRACT_VERSION FAKE_CONTRACT_FLAGS FAKE_CONTRACT_HIDDEN
-               FAKE_CONTRACT_PENDING_INSIDE CC_CONTRACT_BIN CC_CONTRACT_VERSION)
+               FAKE_CONTRACT_PENDING_INSIDE FAKE_CONTRACT_META_EXIT
+               CC_CONTRACT_BIN CC_CONTRACT_VERSION)
 
   setup do
     Mix.shell(Mix.Shell.Process)
@@ -43,6 +44,14 @@ defmodule Mix.Tasks.CrowdControl.ContractTest do
     System.put_env("CC_CONTRACT_BIN", @fake)
     Contract.run([])
     assert_received {:mix_shell, :info, ["CLI contract holds"]}
+  end
+
+  test "valid output cannot hide failing version and help commands" do
+    System.put_env("FAKE_CONTRACT_META_EXIT", "17")
+
+    error = assert_raise Mix.Error, fn -> Contract.run(["--bin", @fake]) end
+    assert error.message =~ "--version failed (status 17)"
+    assert error.message =~ "--help failed (status 17)"
   end
 
   test "a binary whose help lacks a flag fails, naming that flag", %{listed: listed} do

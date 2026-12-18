@@ -11,9 +11,8 @@ defmodule CrowdControl.ReqAdapter do
   name can — so the function is carried in a registered option instead and this
   module is the adapter that invokes it.
 
-  Every module that hands options to `Req` goes through `new/1`, which is what
-  makes "no function ever reaches `Req`'s `:adapter`" a property of one file
-  rather than of every call site.
+  Req 0.5 and 0.6 accept only functions. On those releases the default
+  adapter is itself a function and we install a function directly.
 
       iex> stub = fn request -> {request, Req.Response.new(status: 200)} end
       iex> CrowdControl.ReqAdapter.new(adapter: stub).adapter
@@ -59,6 +58,13 @@ defmodule CrowdControl.ReqAdapter do
   """
   @spec put(Req.Request.t(), t()) :: Req.Request.t()
   def put(request, nil), do: request
+
+  # Both callers start from Req.new/1. Match its native adapter shape rather
+  # than baking the build machine's optional dependency version into the beam.
+  def put(%{adapter: current} = request, adapter) when is_function(current, 1) do
+    fun = if is_atom(adapter), do: &adapter.run/1, else: adapter
+    Req.merge(request, adapter: fun)
+  end
 
   def put(request, module) when is_atom(module) do
     Req.merge(request, adapter: module)

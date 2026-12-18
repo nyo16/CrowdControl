@@ -68,7 +68,18 @@ defmodule CrowdControl.Agent.OmpProviderIntegrationTest do
     on_exit(fn -> TestHelpers.stop_session(pid) end)
     Session.subscribe(pid)
 
-    assert_receive {:crowd_control, ^pid, {:result, "success", %{"result" => echo}}}, 60_000
+    echo =
+      receive do
+        {:crowd_control, ^pid, {:result, "success", %{"result" => text}}} -> text
+        {:crowd_control, ^pid, {:result, subtype, _}} -> flunk("omp returned #{subtype}")
+        {:crowd_control, ^pid, {:exit, status}} -> flunk("omp exited: #{inspect(status)}")
+        {:crowd_control, ^pid, {:error, reason}} -> flunk("omp failed: #{inspect(reason)}")
+      after
+        45_000 ->
+          paths = Enum.map(FakeOpenAIServer.requests(server), &{&1.method, &1.path})
+          flunk("No omp result; loopback requests: #{inspect(paths)}")
+      end
+
     requests = FakeOpenAIServer.requests(server)
     assert Enum.any?(requests, &match?(%{method: "GET", path: "/v1/models"}, &1))
 

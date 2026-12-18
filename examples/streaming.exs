@@ -4,16 +4,16 @@
 
 alias CrowdControl.Session
 
-{:ok, session} =
-  CrowdControl.start_session(
-    model: "sonnet",
-    include_partial_messages: true,
-    timeout: 60_000,
-    api_key: System.fetch_env!("ANTHROPIC_API_KEY")
-  )
-
-Session.subscribe(session)
-:ok = Session.send_prompt(session, "Count from 1 to 10, one number per line.")
+session =
+  case CrowdControl.start_session(
+         model: "sonnet",
+         include_partial_messages: true,
+         timeout: 60_000,
+         api_key: System.fetch_env!("ANTHROPIC_API_KEY")
+       ) do
+    {:ok, session} -> session
+    {:error, reason} -> Mix.raise("Could not start the session: #{inspect(reason)}")
+  end
 
 defmodule CrowdControl.Examples.Streaming do
   def run(session) do
@@ -35,5 +35,13 @@ defmodule CrowdControl.Examples.Streaming do
   end
 end
 
-CrowdControl.Examples.Streaming.run(session)
-Session.stop(session)
+try do
+  Session.subscribe(session)
+
+  case Session.send_prompt(session, "Count from 1 to 10, one number per line.") do
+    :ok -> CrowdControl.Examples.Streaming.run(session)
+    {:error, reason} -> Mix.raise("Could not send the prompt: #{inspect(reason)}")
+  end
+after
+  CrowdControl.stop_all([session])
+end

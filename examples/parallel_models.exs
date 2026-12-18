@@ -14,13 +14,16 @@ opts_list = [
 results = CrowdControl.run_many("In one sentence: what is OTP?", opts_list)
 
 case results do
+  {:error, reasons} ->
+    Mix.raise("Could not start the model sessions: #{inspect(reasons)}")
+
   {:timeout, partial} ->
     IO.puts("Only #{length(partial)} of #{length(opts_list)} finished in time.")
-    Enum.each(partial, fn {_pid, {:result, _, %{"result" => r}}} -> IO.puts(r) end)
+    Enum.each(partial, fn {_pid, {:result, subtype, r}} -> IO.puts(r["result"] || subtype) end)
 
   results when is_list(results) ->
-    Enum.each(results, fn {pid, {:result, _, %{"result" => r}}} ->
+    Enum.each(results, fn {pid, {:result, subtype, r}} ->
       IO.puts("--- #{inspect(pid)} ---")
-      IO.puts(r)
+      IO.puts(r["result"] || subtype)
     end)
 end

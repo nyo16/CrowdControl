@@ -193,7 +193,13 @@ defmodule CrowdControl.AdapterOptionsTest do
     Mock.push_events(ctl, [{:stdout_data, "ready\nhook\n"}])
     assert_receive {:crowd_control, ^pid, {:system_init, %{"session_id" => "id"}}}, 2_000
     TestHelpers.wait_until(fn -> "ACK hook-id\n" in Mock.writes(ctl) end)
+
+    # Both attachments consume the same mock queue. A normal session stop
+    # returns before its linked reader has necessarily stopped polling.
+    reader = :sys.get_state(pid).reader
+    ref = Process.monitor(reader)
     TestHelpers.stop_session(pid)
+    assert_receive {:DOWN, ^ref, :process, ^reader, :normal}, 2_000
 
     key = Store.new_key()
     record = Store.build(key: key, backend: Mock, handle: Mock.handle(ctl, key), opts: opts)

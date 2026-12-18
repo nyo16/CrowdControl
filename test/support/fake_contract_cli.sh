@@ -12,6 +12,7 @@
 # Behaviour knobs (environment):
 #   FAKE_CONTRACT_VERSION        version to report (default 2.1.292)
 #   FAKE_CONTRACT_FLAGS          flags --help lists (default: none)
+#   FAKE_CONTRACT_META_EXIT      exit status after printing version or help
 #   FAKE_CONTRACT_HIDDEN         hidden flags that take an operand
 #                                (default: --permission-prompt-tool)
 #   FAKE_CONTRACT_PENDING_INSIDE=1  put pending_permission_requests inside
@@ -23,7 +24,7 @@ hidden="${FAKE_CONTRACT_HIDDEN:---permission-prompt-tool}"
 case " $* " in
   *" --version "*)
     echo "$version (Claude Code)"
-    exit 0
+    exit "${FAKE_CONTRACT_META_EXIT:-0}"
     ;;
   *" --help "*)
     echo "Usage: claude [options] [command] [prompt]"
@@ -32,7 +33,7 @@ case " $* " in
     for flag in $FAKE_CONTRACT_FLAGS; do
       echo "  $flag <value>    fake help text"
     done
-    exit 0
+    exit "${FAKE_CONTRACT_META_EXIT:-0}"
     ;;
 esac
 

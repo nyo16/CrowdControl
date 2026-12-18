@@ -144,7 +144,19 @@ case CrowdControl.start_sessions(session_opts) do
     elapsed = System.monotonic_time(:millisecond) - started
     IO.puts("#{length(sessions)} Pods running after #{elapsed} ms\n")
 
-    results = CrowdControl.collect(sessions, 120_000)
+    results =
+      try do
+        case CrowdControl.collect(sessions, 120_000) do
+          {:timeout, partial} ->
+            IO.puts(:stderr, "Timed out; showing partial results")
+            partial
+
+          results when is_list(results) ->
+            results
+        end
+      after
+        CrowdControl.stop_all(sessions)
+      end
 
     for {_pid, msg} <- results do
       case msg do
@@ -157,15 +169,15 @@ case CrowdControl.start_sessions(session_opts) do
       "\n#{length(results)}/#{tasks} results in #{System.monotonic_time(:millisecond) - started} ms"
     )
 
-    CrowdControl.stop_all(sessions)
-
-    # Verified, not assumed: ask the API server what is still alive.
-    {:ok, live} = CrowdControl.Backend.Kubernetes.list_live(owner: owner)
-    IO.puts("leaked Pods after stop_all/1: #{length(live)}")
+    # Verified, not assumed: ask the same namespace what is still alive.
+    case CrowdControl.Backend.Kubernetes.list_live(backend) do
+      {:ok, live} -> IO.puts("leaked Pods after stop_all/1: #{length(live)}")
+      {:error, reason} -> Mix.raise("Could not verify cleanup: #{inspect(reason)}")
+    end
 
   {:error, reasons} ->
-    IO.puts("""
-    no sandbox started: #{inspect(reasons)}
+    Mix.raise("""
+    Could not start all sandboxes: #{inspect(reasons)}
 
     Usual causes: no reachable cluster, the optional :kubereq dependency is
     missing, or the CNI does not enforce NetworkPolicy -- that last one reads as
