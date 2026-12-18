@@ -42,7 +42,9 @@ defmodule CrowdControl.Session do
       to `CrowdControl.Backend.Local`. What a reattachable backend persists is
       scrubbed by `CrowdControl.Store.scrub_opts/1`: credentials, service `:env`
       and `:files` are dropped at every level, including inside this tuple.
-    * `:prompt` - initial prompt sent once the CLI starts (optional)
+    * `:prompt` - initial prompt sent once the CLI starts (optional). Validated
+      like `send_prompt/2` before provisioning. A failed initial write stops
+      startup with `{:error, {:write_failed, reason}}`.
     * `:timeout` - ceiling in ms on a single **turn**, after which the session
       self-expires and broadcasts `{:timeout, :session_expired}`. The timer is
       armed at start and re-armed by `send_prompt/2` — **not** by output, so a
@@ -181,9 +183,21 @@ defmodule CrowdControl.Session do
 
   require Logger
 
-  alias CrowdControl.{Agent, Backend, CLI, Protocol, RateLimit, Result, SdkMcp, Store, Telemetry}
+  alias CrowdControl.{
+    Agent,
+    Backend,
+    Cleanup,
+    CLI,
+    Protocol,
+    RateLimit,
+    Result,
+    SdkMcp,
+    Store,
+    Telemetry
+  }
+
   alias CrowdControl.Backend.Shell
-  alias CrowdControl.Session.Control
+  alias CrowdControl.Session.{Collectors, Control}
 
   @default_timeout 300_000
   # 1 MiB, matching the `maxFrameBytes` omp advertises in its ready frame. A
@@ -243,13 +257,16 @@ defmodule CrowdControl.Session do
     # Total cost reported by the previous result, for the per-turn delta.
     :last_cost_usd,
     status: :starting,
-    exited: false,
+    # nil while the CLI can accept another turn, then the outcome of teardown.
+    cleanup_result: nil,
     persist?: false,
     subscribers: %{},
+    collectors: %{},
     buffer: "",
     byte_offset: 0,
-    messages: :queue.new(),
-    message_count: 0,
+    # One current-turn result survives eviction for a late collector, even
+    # when history is disabled. It is not part of public subscriber replay.
+    history: %{messages: :queue.new(), count: 0, evicted_result: nil},
     prompt_seq: 0,
     # The highest turn a result has been attributed to; prompts above it are
     # still waiting for theirs. Persisted with `prompt_seq` (see persist/1).
@@ -367,8 +384,12 @@ defmodule CrowdControl.Session do
   takes; no client-side timeout cuts it short. That is bounded by the backend:
   a Kubernetes sandbox with drained sidecars waits out each Pod's termination
   grace before deleting its network policies, which can take most of a minute.
+
+  Returns `{:error, {:cleanup_failed, reason}}` if the session's teardown
+  failed, including teardown at EOF. The session still exits. A persistent
+  backend leaves a cleanup-only record for a configured reaper to retry.
   """
-  @spec stop(session()) :: :ok
+  @spec stop(session()) :: :ok | {:error, {:cleanup_failed, term()}}
   def stop(session) do
     GenServer.call(session, :stop, :infinity)
   end
@@ -556,6 +577,7 @@ defmodule CrowdControl.Session do
   `record` supplies the handle and, if the key is absent from the store, the
   cursor. An existing store record takes precedence over a caller's snapshot.
   Only one session on this node can hold the key.
+  Returns `:ignore` for a record marked for cleanup.
   """
   @spec start_reattached(Store.t()) :: GenServer.on_start()
   def start_reattached(record) do
@@ -588,6 +610,10 @@ defmodule CrowdControl.Session do
         init({:reattach, %{supplied_record | opts: Store.scrub_opts(supplied_record.opts)}})
     end
   end
+
+  # Applies both to a caller's snapshot and the record read after claiming the
+  # key: teardown may have begun between inventory discovery and this start.
+  def init({:reattach, %{cleanup_pending: true}}), do: :ignore
 
   def init({:reattach, record}) do
     backend = record.backend
@@ -699,7 +725,8 @@ defmodule CrowdControl.Session do
     control = Control.new(backend_opts, agent)
     meta = %{store_key: store_key, agent: agent, backend: backend}
 
-    with :ok <- check_cli_version(backend, control, executable, env, backend_opts),
+    with :ok <- validate_initial_prompt(opts),
+         :ok <- check_cli_version(backend, control, executable, env, backend_opts),
          {:ok, handle, reader} <-
            start_backend(backend, backend_opts, executable, args, env, meta) do
       state = %__MODULE__{
@@ -746,24 +773,30 @@ defmodule CrowdControl.Session do
     persist(state)
 
     case write_init_frames(state) do
-      {:ok, state} ->
-        state = session_started(state)
-        {:ok, maybe_prompt(state, Keyword.get(opts, :prompt))}
-
-      {:error, reason} ->
-        # init/1 returning :stop does not run terminate/2, so the sandbox has
-        # to be torn down here or a billed container leaks.
-        destroy_backend(state)
-        {:stop, reason}
+      {:ok, state} -> maybe_prompt(session_started(state), Keyword.get(opts, :prompt))
+      {:error, reason} -> fail_start(state, reason)
     end
   end
 
-  defp maybe_prompt(state, nil), do: state
+  defp maybe_prompt(state, nil), do: {:ok, state}
 
   defp maybe_prompt(state, prompt) do
-    state = do_send_prompt(state, prompt)
-    persist(state)
-    state
+    case do_send_prompt(state, prompt) do
+      {:ok, state} ->
+        persist(state)
+        {:ok, state}
+
+      {:error, reason, state} ->
+        fail_start(state, reason)
+    end
+  end
+
+  # init/1 returning :stop does not run terminate/2. A failed first write
+  # has no subscribers yet, so return it to the starter after teardown.
+  defp fail_start(state, reason) do
+    destroy_backend(state)
+    session_stopped(state, reason)
+    {:stop, reason}
   end
 
   # provision -> exec -> start_reader, tearing down whatever was created if a
@@ -771,8 +804,8 @@ defmodule CrowdControl.Session do
   # provisions a billed sandbox and then fails to exec would leak it silently.
   defp start_backend(backend, opts, executable, args, env, meta) do
     with {:ok, handle} <- provision(backend, opts, meta),
-         {:ok, handle} <- exec_or_destroy(backend, handle, executable, args, env),
-         {:ok, reader} <- reader_or_destroy(backend, handle, Backend.new_cursor()) do
+         {:ok, handle} <- exec_or_destroy(backend, handle, executable, args, env, opts),
+         {:ok, reader} <- reader_or_destroy(backend, handle, opts) do
       {:ok, handle, reader}
     end
   end
@@ -784,22 +817,27 @@ defmodule CrowdControl.Session do
     end)
   end
 
-  defp exec_or_destroy(backend, handle, executable, args, env) do
+  defp exec_or_destroy(backend, handle, executable, args, env, opts) do
     case backend.exec(handle, executable, args, env) do
       {:ok, handle} -> {:ok, handle}
-      {:error, reason} -> destroy_and_return(backend, handle, reason)
+      {:error, reason} -> destroy_and_return(backend, handle, reason, opts)
     end
   end
 
-  defp reader_or_destroy(backend, handle, cursor) do
-    case backend.start_reader(handle, self(), cursor) do
+  defp reader_or_destroy(backend, handle, opts) do
+    case backend.start_reader(handle, self(), Backend.new_cursor()) do
       {:ok, reader} -> {:ok, reader}
-      {:error, reason} -> destroy_and_return(backend, handle, reason)
+      {:error, reason} -> destroy_and_return(backend, handle, reason, opts)
     end
   end
 
-  defp destroy_and_return(backend, handle, reason) do
-    backend.destroy(handle)
+  defp destroy_and_return(backend, handle, reason, opts) do
+    if Backend.reattachable?(backend) do
+      Cleanup.run(backend, handle, opts[:session_key], opts[:owner])
+    else
+      Cleanup.destroy(backend, handle, opts[:session_key])
+    end
+
     {:error, reason}
   end
 
@@ -896,8 +934,8 @@ defmodule CrowdControl.Session do
           # `claude --input-format stream-json` both keep reading stdin
           # afterwards. Rejecting here would make multi-turn conversations
           # impossible for every CLI that outlives its first result. Only an
-          # exited subprocess (`exited: true`, set on EOF) is really terminal.
-          :completed when not state.exited ->
+          # exited subprocess (teardown attempted on EOF) is really terminal.
+          :completed when is_nil(state.cleanup_result) ->
             state = %{state | status: :running} |> accept_prompt(prompt) |> schedule_timeout()
             persist(state)
             {:reply, :ok, state}
@@ -930,12 +968,12 @@ defmodule CrowdControl.Session do
   end
 
   def handle_call(:get_messages, _from, state) do
-    {:reply, :queue.to_list(state.messages), state}
+    {:reply, :queue.to_list(state.history.messages), state}
   end
 
   def handle_call(:stop, _from, state) do
     state = destroy_backend(state)
-    {:stop, :normal, :ok, state}
+    {:stop, :normal, state.cleanup_result, state}
   end
 
   def handle_call({:respond, _id, _decision}, _from, %{control: %{capable?: false}} = state),
@@ -979,6 +1017,12 @@ defmodule CrowdControl.Session do
   def handle_call(:pending_requests, _from, state), do: {:reply, {:error, :unsupported}, state}
 
   @impl true
+  def handle_cast({:collect, pid, tag}, state),
+    do: {:noreply, Collectors.subscribe(state, pid, tag)}
+
+  def handle_cast({:uncollect, tag}, state),
+    do: {:noreply, Collectors.unsubscribe(state, tag)}
+
   def handle_cast({:stdout_data, data}, state) do
     buffer = state.buffer <> data
     {lines, remainder} = Protocol.split_lines(buffer)
@@ -1017,6 +1061,22 @@ defmodule CrowdControl.Session do
     end
   end
 
+  def handle_cast({:reader_error, :stream_too_large}, state), do: stop_stream_too_large(state)
+
+  def handle_cast({:reader_error, reason}, state) do
+    state = destroy_backend(state)
+    broadcast(state, {:error, reason})
+    {:stop, :normal, %{state | status: :error}}
+  end
+
+  def handle_cast({:reader_disconnected, reason}, %{persist?: true} = state) do
+    # The reader closed its endpoint, not the sandbox. Leave the last
+    # committed offset and handle for reattachment, including on terminate.
+    state = shutdown_control(%{state | backend_state: nil, status: :error})
+    broadcast(state, {:error, reason})
+    {:stop, :normal, state}
+  end
+
   def handle_cast(:eof, state) do
     exit_status =
       case await_exit(state, 1_000) do
@@ -1025,7 +1085,7 @@ defmodule CrowdControl.Session do
       end
 
     status = if exit_status == 0 or state.status == :completed, do: :completed, else: :error
-    state = %{state | status: status, exited: true, exit_status: exit_status}
+    state = %{state | status: status, exit_status: exit_status}
 
     if status == :error do
       Logger.warning("Session exited with error, exit_status=#{inspect(exit_status)}")
@@ -1112,6 +1172,9 @@ defmodule CrowdControl.Session do
     |> noreply()
   end
 
+  def handle_info({{:collector_down, tag}, _ref, :process, _pid, _reason}, state),
+    do: {:noreply, Collectors.unsubscribe(state, tag)}
+
   def handle_info({:DOWN, ref, :process, pid, _}, state)
       when :erlang.map_get(pid, state.subscribers) == ref do
     {:noreply, %{state | subscribers: Map.delete(state.subscribers, pid)}}
@@ -1179,6 +1242,13 @@ defmodule CrowdControl.Session do
     end
   end
 
+  defp validate_initial_prompt(opts) do
+    case Keyword.fetch(opts, :prompt) do
+      :error -> :ok
+      {:ok, prompt} -> validate_prompt(prompt, Keyword.get(opts, :max_prompt_size))
+    end
+  end
+
   defp validate_prompt(prompt, _max) when not is_binary(prompt), do: {:error, :invalid_prompt}
 
   defp validate_prompt(prompt, max) do
@@ -1212,7 +1282,19 @@ defmodule CrowdControl.Session do
 
   # A prompt accepted while the deadline's interrupt grace runs starts a new
   # turn with a fresh deadline; the old grace timer must not destroy it.
-  defp accept_prompt(state, prompt), do: state |> clear_grace() |> do_send_prompt(prompt)
+  defp accept_prompt(state, prompt) do
+    state = clear_grace(state)
+
+    case do_send_prompt(state, prompt) do
+      {:ok, state} ->
+        state
+
+      {:error, reason, state} ->
+        Logger.error("Session could not write prompt: #{inspect(reason)}")
+        broadcast(state, {:error, reason})
+        state
+    end
+  end
 
   defp do_send_prompt(state, prompt) do
     turn = state.prompt_seq + 1
@@ -1221,16 +1303,12 @@ defmodule CrowdControl.Session do
       Keyword.put(state.agent_opts, :prompt_uuid, Protocol.prompt_uuid(state.store_key, turn))
 
     encoded = state.agent.encode_prompt(prompt, state.prompt_seq, opts)
-    state = %{state | prompt_seq: turn}
+    # Reserve the turn even on an ambiguous write; never reuse its UUID.
+    state = %{state | prompt_seq: turn, history: %{state.history | evicted_result: nil}}
 
     case write_frame(state, encoded) do
-      :ok ->
-        state |> turn_started() |> sync_idle()
-
-      {:error, reason} ->
-        Logger.error("Session could not write prompt: #{inspect(reason)}")
-        broadcast(state, {:error, {:write_failed, reason}})
-        state
+      :ok -> {:ok, state |> turn_started() |> sync_idle()}
+      {:error, reason} -> {:error, {:write_failed, reason}, state}
     end
   end
 
@@ -1245,12 +1323,26 @@ defmodule CrowdControl.Session do
   defp destroy_backend(%{backend_state: nil} = state), do: state
 
   defp destroy_backend(state) do
-    state.backend.destroy(state.backend_state)
-    # Drop the record in the same breath as the sandbox. A record outliving its
-    # sandbox is worse than no record: the reaper would try to reattach to a
-    # container that no longer exists.
-    forget(state)
-    shutdown_control(%{state | backend_state: nil})
+    result =
+      if state.persist? do
+        Cleanup.run(state.backend, state.backend_state, state.store_key, state.owner)
+      else
+        Cleanup.destroy(state.backend, state.backend_state, state.store_key)
+      end
+
+    state = shutdown_control(%{state | backend_state: nil})
+
+    case result do
+      :ok ->
+        %{state | cleanup_result: :ok}
+
+      {:error, reason} ->
+        # EOF leaves this process alive for history reads. It can no longer
+        # checkpoint or drive the sandbox, so don't block a cleanup retry.
+        if state.persist?, do: Registry.unregister(CrowdControl.SessionRegistry, state.store_key)
+        broadcast(state, {:error, :cleanup_failed})
+        %{state | cleanup_result: {:error, {:cleanup_failed, reason}}}
+    end
   end
 
   # Persistence is skipped entirely for backends that cannot reattach -- a store
@@ -1293,9 +1385,6 @@ defmodule CrowdControl.Session do
 
   defp restore_turns(state, _control), do: state
 
-  defp forget(%{persist?: false}), do: :ok
-  defp forget(state), do: Store.delete(state.store_key)
-
   # A remote sandbox writes its output to a file that grows without bound. The
   # cap destroys the sandbox rather than rotating the file: rotation would
   # invalidate every persisted byte offset and silently corrupt resume, which is
@@ -1334,10 +1423,7 @@ defmodule CrowdControl.Session do
     state = sync_timer(state)
     persist(state)
 
-    # Tell the reader these bytes are through, so it can lift any backpressure
-    # pause it applied. Backends whose reader never pauses (Local) simply
-    # ignore it.
-    if is_pid(state.reader), do: send(state.reader, {:cc_ack, delivered})
+    if Backend.reader_acks?(state.backend), do: send(state.reader, {:cc_ack, delivered})
 
     noreply(state)
   end
@@ -1505,20 +1591,33 @@ defmodule CrowdControl.Session do
 
   defp init_version_gate(_state, _init), do: :ok
 
-  defp accumulate(%{max_messages: 0} = state, _msg), do: state
+  defp accumulate(%{max_messages: 0} = state, msg), do: remember_evicted(state, msg)
 
-  defp accumulate(%{message_count: count, max_messages: count} = state, msg) do
-    %{state | messages: :queue.in(msg, :queue.drop(state.messages))}
+  defp accumulate(%{history: %{count: count} = history, max_messages: count} = state, msg) do
+    {{:value, dropped}, messages} = :queue.out(history.messages)
+    history = %{history | messages: :queue.in(msg, messages)}
+    remember_evicted(%{state | history: history}, dropped)
   end
 
-  defp accumulate(state, msg) do
-    %{state | messages: :queue.in(msg, state.messages), message_count: state.message_count + 1}
+  defp accumulate(%{history: history} = state, msg) do
+    history = %{history | messages: :queue.in(msg, history.messages), count: history.count + 1}
+    %{state | history: history}
   end
+
+  defp remember_evicted(
+         %{prompt_seq: turn, history: %{evicted_result: nil} = history} = state,
+         {:result, _, %{"turn" => turn}} = msg
+       ),
+       do: %{state | history: %{history | evicted_result: msg}}
+
+  defp remember_evicted(state, _msg), do: state
 
   defp broadcast(state, message) do
     Enum.each(state.subscribers, fn {pid, _ref} ->
       send(pid, {:crowd_control, self(), message})
     end)
+
+    Collectors.broadcast(state.collectors, message)
   end
 
   # Broadcasts are fire-and-forget, so a subscriber that attaches after the CLI
@@ -1529,7 +1628,7 @@ defmodule CrowdControl.Session do
   # session's life. Deferred control requests are replayed too: after a
   # reattach they are the only way a new subscriber learns of them.
   defp replay_history(state, pid) do
-    state.messages
+    state.history.messages
     |> :queue.to_list()
     |> Enum.each(&send(pid, {:crowd_control, self(), &1}))
 
@@ -1537,7 +1636,11 @@ defmodule CrowdControl.Session do
       send(pid, {:crowd_control, self(), {:control_request, id, entry.subtype, entry.request}})
     end
 
-    if state.exited do
+    if match?({:error, _}, state.cleanup_result) do
+      send(pid, {:crowd_control, self(), {:error, :cleanup_failed}})
+    end
+
+    if state.cleanup_result do
       send(pid, {:crowd_control, self(), {:exit, state.exit_status}})
     end
 

@@ -37,7 +37,7 @@ defmodule CrowdControl.Backend.Sandboxd do
   | `alive?/1` | `GET /v1/health` |
   | `destroy/1` | `c:CrowdControl.Provider.release/1`, idempotent |
   | `list_live/1` | `c:CrowdControl.Provider.list_live/1`, so `CrowdControl.Reaper` needs no change |
-  | `reattach/2` | `c:CrowdControl.Provider.reconnect/1`, then `start_reader/3` at the persisted offset |
+  | `reattach/2` | `c:CrowdControl.Provider.reconnect/1`, then authenticated status and cursor validation |
   | `scrub/1` | drop the endpoint, scrub the config, then `c:CrowdControl.Provider.scrub/1` |
 
   ## Agent configuration files land here before the CLI starts
@@ -64,8 +64,14 @@ defmodule CrowdControl.Backend.Sandboxd do
   arrived within the agent's idle window. Those cannot be distinguished in-band
   without injecting a keepalive byte into a stream whose offsets are
   load-bearing, so the reader asks `GET /v1/status`: still alive, or more bytes
-  than it has consumed, means re-request from the current offset. Otherwise it
-  is EOF.
+  than it has consumed, means re-request from the current offset. Only a
+  started, finished execution with every byte delivered can signal EOF.
+  Transport retries never replay stdin or exec. If the connection cannot be
+  restored, the session detaches without destroying the sandbox or its cursor.
+
+  `:max_stream_bytes` is enforced inside the daemon, even while disconnected.
+  A capped launch requires an agent advertising that capability. Uncapped
+  launches and recovery remain compatible with the original v1 agent.
 
   ## Backpressure
 
@@ -101,6 +107,7 @@ defmodule CrowdControl.Backend.Sandboxd do
 
   @default_max_inflight 4 * 1024 * 1024
   @status_wait_ms 25_000
+  @retry_delays [100, 200, 400]
 
   defstruct [
     :provider,
@@ -120,6 +127,7 @@ defmodule CrowdControl.Backend.Sandboxd do
           config: keyword()
         }
 
+  @impl true
   @doc false
   @spec reattachable?() :: true
   def reattachable?, do: true
@@ -151,7 +159,7 @@ defmodule CrowdControl.Backend.Sandboxd do
 
   def exec(%__MODULE__{} = handle, executable, args, env) do
     with :ok <- stage_agent_files(handle),
-         :ok <- API.exec(handle.endpoint, executable, args, env) do
+         :ok <- API.exec(handle.endpoint, executable, args, env, handle.config[:max_stream_bytes]) do
       {:ok, handle}
     end
   end
@@ -186,6 +194,9 @@ defmodule CrowdControl.Backend.Sandboxd do
   # --- reader ---
 
   @impl true
+  def reader_acks?, do: true
+
+  @impl true
   def start_reader(%__MODULE__{endpoint: nil}, _session_pid, _cursor),
     do: {:error, {:sandboxd, :not_provisioned}}
 
@@ -194,6 +205,7 @@ defmodule CrowdControl.Backend.Sandboxd do
       handle: handle,
       session: session_pid,
       offset: cursor.byte_offset,
+      retries: @retry_delays,
       inflight: 0,
       max_inflight: handle.config[:max_inflight_bytes] || @default_max_inflight,
       resp: nil
@@ -208,7 +220,7 @@ defmodule CrowdControl.Backend.Sandboxd do
   #
   # `Finch.HTTP1.Pool.async_request/3` spawn_links its worker task to *this*
   # process, so an abnormal task exit would otherwise kill the reader before it
-  # could cast `:eof` — measured: `exit(task, :boom)` takes the reader down with
+  # could retry — measured: `exit(task, :boom)` takes the reader down with
   # reason `:boom` and the session never learns the stream ended. Link-propagated
   # `:kill` arrives as a trappable `{:EXIT, pid, :killed}`, so trapping covers
   # every case. (Cancellation is already safe: Finch unlinks before exiting.)
@@ -224,7 +236,7 @@ defmodule CrowdControl.Backend.Sandboxd do
   defp reader_loop(state) do
     case API.stream(state.handle.endpoint, state.offset) do
       {:ok, resp} -> consume(%{state | resp: resp})
-      {:error, reason} -> fail(state, reason)
+      {:error, reason} -> retry_or_detach(state, reason, &reader_loop/1)
     end
   end
 
@@ -245,7 +257,7 @@ defmodule CrowdControl.Backend.Sandboxd do
           # would kill this spawn_linked reader and take the session with it —
           # the "session left hanging" the reader contract exists to prevent.
           {:error, reason} ->
-            fail(state, API.stream_error(reason))
+            retry_or_detach(state, API.stream_error(reason), &reader_loop/1)
 
           # Load-bearing, not defensive. A chunk already dispatched by a task
           # being cancelled can land after Req has drained the mailbox, carrying
@@ -261,12 +273,12 @@ defmodule CrowdControl.Backend.Sandboxd do
 
   # The session going away is not a failure and needs no :eof — there is nobody
   # left to tell. Anything else exiting abnormally is the Finch task dying, which
-  # is a transport failure and must produce exactly one :eof.
+  # is a transport failure. A paused reader already cancelled its request.
   defp on_exit_signal(state, pid, reason, continue) do
     cond do
       pid == state.session -> :ok
-      reason == :normal -> continue.(state)
-      true -> fail(state, {:stream_task_exit, reason})
+      reason == :normal or is_nil(state.resp) -> continue.(state)
+      true -> retry_or_detach(state, {:sandboxd, {:transport, :stream_task_exit}}, &reader_loop/1)
     end
   end
 
@@ -295,7 +307,13 @@ defmodule CrowdControl.Backend.Sandboxd do
     GenServer.cast(state.session, {:stdout_data, data})
 
     delivered = byte_size(data)
-    %{state | offset: state.offset + delivered, inflight: state.inflight + delivered}
+
+    %{
+      state
+      | offset: state.offset + delivered,
+        inflight: state.inflight + delivered,
+        retries: @retry_delays
+    }
   end
 
   defp ack(state, bytes), do: %{state | inflight: max(state.inflight - bytes, 0)}
@@ -303,15 +321,18 @@ defmodule CrowdControl.Backend.Sandboxd do
   # The response ended. That is not necessarily EOF — the agent also ends an
   # idle stream — so the authoritative answer comes from GET /v1/status.
   defp on_stream_end(state) do
-    case API.status(state.handle.endpoint, 0) do
-      {:ok, %{alive: false, bytes: bytes}} when bytes <= state.offset ->
-        GenServer.cast(state.session, :eof)
+    case resume_status(state.handle.endpoint, state.offset) do
+      {:ok, %{error: "capture_read_failed"}} ->
+        reader_error(state, "capture_read_failed")
+
+      {:ok, %{alive: false, bytes: bytes, error: error}} when bytes == state.offset ->
+        if error, do: reader_error(state, error), else: GenServer.cast(state.session, :eof)
 
       {:ok, _status} ->
-        reader_loop(%{state | resp: nil})
+        reader_loop(%{state | resp: nil, retries: @retry_delays})
 
       {:error, reason} ->
-        fail(state, reason)
+        retry_or_detach(state, reason, &on_stream_end/1)
     end
   end
 
@@ -345,11 +366,41 @@ defmodule CrowdControl.Backend.Sandboxd do
     end
   end
 
-  # :eof exactly once, including on transport error, so the session is never
-  # left hanging on a stream that will never produce another byte.
-  defp fail(state, reason) do
-    Logger.warning("sandboxd reader stopped: #{inspect(reason)}")
-    GenServer.cast(state.session, :eof)
+  defp reader_error(state, error) do
+    reason = if error == "stream_too_large", do: :stream_too_large, else: {:sandboxd, error}
+    GenServer.cast(state.session, {:reader_error, reason})
+  end
+
+  # A reader cannot replace a provider-owned tunnel in the Session's handle.
+  # Retry idempotent GETs here, then leave the cursor for a fresh attachment.
+  defp retry_or_detach(%{retries: [delay | rest]} = state, reason, resume) do
+    if transient?(reason) do
+      receive do
+        {:EXIT, pid, _} when pid == state.session -> :ok
+      after
+        delay -> resume.(%{state | retries: rest, resp: nil})
+      end
+    else
+      detach(state, reason)
+    end
+  end
+
+  defp retry_or_detach(state, reason, _resume), do: detach(state, reason)
+
+  defp transient?({:sandboxd, {:transport, _}}), do: true
+
+  defp transient?({:sandboxd, {:http_status, status, _}}),
+    do: status in [408, 429] or status >= 500
+
+  defp transient?(_), do: false
+
+  defp detach(state, reason) do
+    disconnect(state.handle.provider, state.handle.provider_handle)
+    GenServer.cast(state.session, {:reader_disconnected, reason})
+  end
+
+  defp disconnect(provider, handle) do
+    if function_exported?(provider, :disconnect, 1), do: provider.disconnect(handle)
   end
 
   # --- lifecycle ---
@@ -377,10 +428,8 @@ defmodule CrowdControl.Backend.Sandboxd do
         if expired?(deadline), do: :timeout, else: do_await_exit(handle, deadline)
 
       {:error, _reason} ->
-        # An unreachable agent is an exited-but-unknown CLI, which the behaviour
-        # spells `{:ok, nil}`. Reporting :timeout would make Session wait out
-        # its full timeout on a sandbox that is already gone.
-        {:ok, nil}
+        # Unreachable is not proof that a CLI exited.
+        :timeout
     end
   end
 
@@ -467,16 +516,24 @@ defmodule CrowdControl.Backend.Sandboxd do
   @impl true
   def reattach(%__MODULE__{provider: nil}, _cursor), do: {:error, {:sandboxd, :not_provisioned}}
 
-  def reattach(%__MODULE__{} = handle, _cursor) do
-    # The resource persisted; the path did not. reconnect/1 rebuilds the
-    # endpoint — including a host port that Docker reassigns on every start —
-    # and start_reader/3 then resumes at the persisted offset.
-    case handle.provider.reconnect(handle.provider_handle) do
-      {:ok, provider_handle, endpoint} ->
-        {:ok, %{handle | provider_handle: provider_handle, endpoint: endpoint}}
+  def reattach(%__MODULE__{} = handle, cursor) do
+    with {:ok, provider_handle, endpoint} <- handle.provider.reconnect(handle.provider_handle) do
+      case resume_status(endpoint, cursor.byte_offset) do
+        {:ok, _status} ->
+          {:ok, %{handle | provider_handle: provider_handle, endpoint: endpoint}}
 
-      {:error, reason} ->
-        {:error, reason}
+        {:error, _} = error ->
+          disconnect(handle.provider, provider_handle)
+          error
+      end
+    end
+  end
+
+  defp resume_status(endpoint, offset) do
+    case API.status(endpoint) do
+      {:ok, %{started: false}} -> {:error, {:sandboxd, :not_started}}
+      {:ok, %{bytes: bytes}} when bytes < offset -> {:error, {:sandboxd, :capture_truncated}}
+      result -> result
     end
   end
 
@@ -487,11 +544,12 @@ defmodule CrowdControl.Backend.Sandboxd do
       | # Wholesale, not field-by-field: the endpoint is entirely ephemeral, and
         # a future field on it would otherwise leak by omission.
         endpoint: nil,
-        config: Store.scrub_opts(handle.config),
+        config: Keyword.take(handle.config, [:max_inflight_bytes]),
         provider_handle: Provider.scrub(handle.provider, handle.provider_handle)
     }
   end
 
+  @impl true
   @doc """
   Age of the sandbox in milliseconds, delegated to the provider.
 

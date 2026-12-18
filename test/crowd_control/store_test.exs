@@ -3,7 +3,7 @@ defmodule CrowdControl.StoreTest do
   # globally-named table, and the DETS cases stop and restart that process.
   use ExUnit.Case, async: false
 
-  alias CrowdControl.{Session, Store, TestHelpers}
+  alias CrowdControl.{Backend, Provider, Session, Store, TestHelpers}
   alias CrowdControl.Store.{DETS, ETS}
 
   # Overrides go first: Keyword.get/3 takes the leftmost match, so appending
@@ -48,7 +48,7 @@ defmodule CrowdControl.StoreTest do
     dirty =
       record(key, opts: opts, backend: backend, handle: handle, byte_offset: 71, buffer: "half")
 
-    safe = [image: "sandbox"]
+    safe = []
 
     clean = %{
       dirty
@@ -176,6 +176,55 @@ defmodule CrowdControl.StoreTest do
     assert :binary.match(:erlang.term_to_binary(checkpoint), "SECRET-") == :nomatch
   end
 
+  test "the raw first checkpoint drops nested transport credentials and launch data" do
+    mock = Backend.Mock
+    ctl = start_supervised!({mock, []})
+    callback = {__MODULE__, :authorize, []}
+
+    provider =
+      {Provider.Gce,
+       project: "project",
+       zone: "zone-a",
+       token_provider: {GcpCompute.TokenProvider.Static, "SECRET-static"},
+       req_options: [headers: [{"authorization", "SECRET-req"}]],
+       sandboxd_url: "https://example.test/download?signature=SECRET-signed",
+       services: [
+         %{name: "db", env: %{"KEY" => "SECRET-env"}, files: [%{content: "SECRET-file"}]}
+       ]}
+
+    opts = [
+      backend: {mock, mock: ctl, provider: provider, can_use_tool: callback},
+      kubeconfig: kubeconfig("https://cluster.test"),
+      settings_json: ~s({"env":{"KEY":"SECRET-settings"}}),
+      agent_env: %{"KEY" => "SECRET-agent"},
+      idle_timeout: 45_000
+    ]
+
+    pid = start_supervised!({Session, opts})
+    key = :sys.get_state(pid).store_key
+    on_exit(fn -> Store.delete(key) end)
+
+    assert [{^key, checkpoint}] = :ets.lookup(ETS.table(), key)
+    refute :erlang.term_to_binary(checkpoint) =~ "SECRET-"
+    assert checkpoint.opts[:can_use_tool] == callback
+    assert checkpoint.opts[:idle_timeout] == 45_000
+    assert {^mock, config} = checkpoint.opts[:backend]
+    assert config[:mock] == ctl
+    assert config[:provider] == {Provider.Gce, project: "project", zone: "zone-a"}
+  end
+
+  defp kubeconfig(url) do
+    Kubereq.Kubeconfig.new!(
+      current_context: "ctx",
+      current_cluster: %{"server" => url},
+      current_user: %{"token" => "SECRET-token", "client-key-data" => "SECRET-key"},
+      current_namespace: "ns",
+      contexts: [],
+      clusters: [],
+      users: []
+    )
+  end
+
   test "point and enumeration reads scrub a legacy record without rewriting a stale cursor" do
     key = Store.new_key()
     {dirty, clean} = legacy_record(key)
@@ -191,7 +240,7 @@ defmodule CrowdControl.StoreTest do
     for backend <- [CrowdControl.Backend.Docker, CrowdControl.Backend.Kubernetes] do
       handle = struct!(backend, config: [context: "keep", oauth_token: "SECRET-oauth"])
       rec = record("direct", backend: backend, handle: handle)
-      assert Store.scrub_record(rec) == %{rec | handle: %{handle | config: [context: "keep"]}}
+      assert Store.scrub_record(rec) == %{rec | opts: [], handle: %{handle | config: []}}
     end
   end
 
@@ -201,6 +250,119 @@ defmodule CrowdControl.StoreTest do
   end
 
   describe "Store.DETS durability" do
+    @tag :tmp_dir
+    test "only new directories are private and an existing table is locked down", %{tmp_dir: dir} do
+      File.chmod!(dir, 0o750)
+      path = Path.join(dir, "sessions.dets")
+      start_supervised!({DETS, path: path})
+      assert mode(dir) == 0o750
+      assert mode(path) == 0o600
+      :ok = stop_supervised(DETS)
+
+      File.chmod!(path, 0o644)
+      start_supervised!({DETS, path: path})
+      assert mode(path) == 0o600
+      :ok = stop_supervised(DETS)
+
+      nested = Path.join(dir, "new/private/table.dets")
+      start_supervised!({DETS, path: nested})
+      assert mode(dir) == 0o750
+      assert mode(Path.join(dir, "new")) == 0o700
+      assert mode(Path.dirname(nested)) == 0o700
+      assert mode(nested) == 0o600
+    end
+
+    @tag :tmp_dir
+    test "migration keeps only the original targets, cursor and control state", %{tmp_dir: dir} do
+      path = Path.join(dir, "old.dets")
+      cluster = "https://original.test"
+      endpoint = "https://compute.test"
+      control = %{pending: %{}, turns: %{prompt_seq: 2, attributed: 1}, paused_remaining_ms: 150}
+
+      opts = [
+        token_provider: {GcpCompute.TokenProvider.Static, "SECRET-static"},
+        req_options: [auth: {:bearer, "SECRET-bearer"}],
+        agent_env: %{"KEY" => "SECRET-agent"},
+        services: [%{name: "db", command: ["SECRET-command"], env: %{"PW" => "SECRET-env"}}],
+        other_launch_data: "SECRET-unknown"
+      ]
+
+      kube = [kubeconfig: kubeconfig(cluster)] ++ opts
+
+      pod =
+        %Backend.Kubernetes{namespace: "ns", pod_name: "pod", config: kube}
+        |> Map.delete(:cluster_id)
+
+      gce = [project: "project", zone: "zone-a", base_url: endpoint] ++ opts
+
+      vm = %{
+        __struct__: Provider.Gce,
+        config: gce,
+        project: "project",
+        zone: "zone-a",
+        instance_name: "vm",
+        owner: "worker",
+        session_key: "vm",
+        tunnel: self()
+      }
+
+      sandbox = %Backend.Sandboxd{
+        provider: Provider.Gce,
+        provider_handle: vm,
+        endpoint: %Provider.Endpoint{base_url: "http://localhost", token: "SECRET-endpoint"},
+        config: [provider: {Provider.Gce, gce}] ++ opts
+      }
+
+      {:ok, table} = :dets.open_file(make_ref(), file: to_charlist(path))
+
+      for {key, backend, handle} <- [
+            {"pod", Backend.Kubernetes, pod},
+            {"vm", Backend.Sandboxd, sandbox}
+          ] do
+        old =
+          record(key,
+            backend: backend,
+            handle: handle,
+            opts: [backend: {backend, handle.config}, timeout: 42] ++ opts,
+            control: control,
+            owner: "worker",
+            byte_offset: 57,
+            buffer: "partial"
+          )
+
+        :ok = :dets.insert(table, {key, old})
+      end
+
+      :ok = :dets.close(table)
+      start_supervised!({DETS, path: path})
+
+      for key <- ["pod", "vm"] do
+        assert [{^key, stored}] = :dets.lookup(DETS.table(), key)
+        refute :erlang.term_to_binary(stored) =~ "SECRET-"
+        assert %{owner: "worker", control: ^control, byte_offset: 57, buffer: "partial"} = stored
+        assert stored.opts[:timeout] == 42
+        assert Store.scrub_record(stored) == stored
+      end
+
+      {:ok, %{handle: pod}} = DETS.get("pod")
+      assert pod.cluster_id == :crypto.hash(:sha256, cluster)
+      assert pod.namespace == "ns"
+      assert pod.pod_name == "pod"
+
+      fresh = [kubeconfig: kubeconfig("https://different.test")]
+
+      assert {:error, {:k8s, :target_mismatch}} =
+               Backend.Kubernetes.reattach(%{pod | config: fresh}, %{})
+
+      {:ok, %{handle: sandbox}} = DETS.get("vm")
+      assert sandbox.endpoint == nil
+
+      assert %{project: "project", zone: "zone-a", instance_name: "vm", config: [], tunnel: nil} =
+               sandbox.provider_handle
+
+      assert sandbox.provider_handle.api_endpoint_id == :crypto.hash(:sha256, endpoint)
+    end
+
     @tag :tmp_dir
     test "opening an old file rewrites its records without losing recovery state", %{tmp_dir: dir} do
       path = Path.join(dir, "legacy.dets") |> to_charlist()
@@ -259,6 +421,8 @@ defmodule CrowdControl.StoreTest do
       DETS.delete("synced")
     end
   end
+
+  defp mode(path), do: Bitwise.band(File.stat!(path).mode, 0o777)
 
   describe "Backend.Local writes nothing" do
     test "a full local session lifecycle leaves zero records" do

@@ -145,7 +145,79 @@ defmodule CrowdControl.Backend.LocalTest do
     end
   end
 
+  describe "write/2" do
+    test "writes iodata and returns NetRunner errors for closed and dead pipes" do
+      {:ok, handle} = Local.provision([])
+      {:ok, handle} = Local.exec(handle, "/bin/cat", [], %{})
+
+      try do
+        assert :ok = Local.write(handle, ["a", [0, "b"]])
+        assert :ok = NetRunner.Process.close_stdin(handle.proc)
+        assert {:error, :closed} = Local.write(handle, "lost")
+        assert read_all(handle.proc, []) == <<"a", 0, "b">>
+      after
+        Local.destroy(handle)
+      end
+
+      assert {:error, :process_exited} = Local.write(handle, "lost")
+    end
+  end
+
   describe "reader contract" do
+    test "checks byte credit between reads and resumes only at the low watermark" do
+      {:ok, handle} = Local.provision(max_inflight_bytes: 8)
+      {:ok, reader} = Local.start_reader(%{handle | proc: self()}, self(), Backend.new_cursor())
+
+      assert_receive {:"$gen_call", first, {:read, :stdout, 8}}
+      GenServer.reply(first, {:ok, "123"})
+      assert_receive {:"$gen_cast", {:stdout_data, "123"}}
+      assert_receive {:"$gen_call", second, {:read, :stdout, 5}}
+
+      # Acks sent during a blocking read must be consumed before the next
+      # call, not left indefinitely in the reader's mailbox.
+      send(reader, {:cc_ack, 3})
+      GenServer.reply(second, {:ok, "45"})
+      assert_receive {:"$gen_cast", {:stdout_data, "45"}}
+      assert_receive {:"$gen_call", third, {:read, :stdout, 6}}
+      assert {:messages, []} = Process.info(reader, :messages)
+
+      GenServer.reply(third, {:ok, "6789ab"})
+      assert_receive {:"$gen_cast", {:stdout_data, "6789ab"}}
+      send(reader, {:cc_ack, 3})
+      refute_receive {:"$gen_call", _, {:read, :stdout, _}}, 50
+
+      send(reader, {:cc_ack, 1})
+      assert_receive {:"$gen_call", last, {:read, :stdout, 4}}
+      GenServer.reply(last, :eof)
+      assert_receive {:"$gen_cast", :eof}
+    end
+
+    test "a real session keeps reading through repeated pauses mid-line" do
+      {:ok, session} =
+        CrowdControl.Session.start_link(
+          executable: TestHelpers.fake_cli_path(),
+          backend: {Local, max_inflight_bytes: 16},
+          prompt: "hello"
+        )
+
+      try do
+        CrowdControl.Session.subscribe(session)
+        assert_receive {:crowd_control, ^session, {:result, "success", _}}, 5_000
+      after
+        TestHelpers.stop_session(session)
+      end
+    end
+
+    test "a read failure ends the stream exactly once" do
+      {:ok, reader} = Local.start_reader(%Local{proc: self()}, self(), Backend.new_cursor())
+      ref = Process.monitor(reader)
+      assert_receive {:"$gen_call", from, {:read, :stdout, _}}
+      GenServer.reply(from, {:error, :closed})
+      assert_receive {:"$gen_cast", :eof}
+      assert_receive {:DOWN, ^ref, :process, ^reader, :normal}
+      refute_received {:"$gen_cast", _}
+    end
+
     test "drains the last stdout bytes when exit notification wins the race with a parked read" do
       test = self()
       {:ok, _reader} = Local.start_reader(%Local{proc: test}, test, Backend.new_cursor())

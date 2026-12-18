@@ -59,6 +59,8 @@ defmodule CrowdControl.Store do
   container nobody can reap.
   """
 
+  alias CrowdControl.{Backend, Provider}
+
   @typedoc """
   A persisted session.
 
@@ -72,6 +74,8 @@ defmodule CrowdControl.Store do
     * `:opts` — the session opts, replayed on reattach
     * `:owner` — this node's owner id; scopes reaping (see `CrowdControl.Reaper`)
     * `:updated_at` — `System.system_time(:millisecond)`
+    * `:cleanup_pending` — when true, retry destruction only; never reattach.
+      Absent from active sessions and legacy records.
     * `:control` — see `t:control/0`; absent from records written before it
       existed, which reattach as if nothing were pending
   """
@@ -85,6 +89,7 @@ defmodule CrowdControl.Store do
           required(:opts) => keyword(),
           required(:owner) => String.t(),
           required(:updated_at) => integer(),
+          optional(:cleanup_pending) => boolean(),
           optional(:control) => control() | nil,
           optional(atom()) => term()
         }
@@ -233,31 +238,64 @@ defmodule CrowdControl.Store do
       :proxy_token,
       :auth_token,
       :sandboxd_secret,
-      :gce_config
+      :gce_config,
+      :token_provider,
+      :kubeconfig,
+      :req_options,
+      :req_adapter,
+      :agent_env,
+      :resolved_docker_host,
+      :docker_host,
+      :api_url,
+      :proxy_url,
+      :base_url,
+      :sandboxd_url,
+      :mcp_config,
+      :settings,
+      :settings_json,
+      :agents,
+      :extra_args,
+      :prompt,
+      :system_prompt,
+      :append_system_prompt
     ]
   end
 
+  # Reattachment never launches the CLI or provisions another sandbox. Only
+  # the running protocol, limits and control callbacks need session options.
+  @session_keys [
+    :agent,
+    :backend,
+    :provider,
+    :timeout,
+    :idle_timeout,
+    :max_prompt_size,
+    :max_line_bytes,
+    :max_stream_bytes,
+    :max_messages,
+    :can_use_tool,
+    :hooks,
+    :sdk_mcp_servers,
+    :on_control_request,
+    :permission_timeout,
+    :interrupt_grace,
+    :max_pending_control,
+    :reattach_reply_timeout,
+    :allowed_tools,
+    :permission_mode,
+    :streaming_behavior
+  ]
+  @backends [Backend.Docker, Backend.Kubernetes, Backend.Sandboxd]
+  @providers [Provider.Docker, Provider.Compose, Provider.Gce]
+
   @doc """
-  Remove credentials from an options keyword list.
+  Keep recovery options, including inside backend and provider tuples.
 
-  Store records outlive the process that wrote them, and with
-  `CrowdControl.Store.DETS` they outlive the VM on disk. Nothing about
-  reattaching a session needs its API key — the sandbox already holds whatever
-  environment it was started with — so the key has no business being written
-  down.
-
-  The scrub applies at every level a credential can hide:
-
-    * `secret_keys/0` are dropped from `opts`;
-    * a `backend: {module, keyword}` tuple, and a `provider: {module, keyword}`
-      tuple inside it, are scrubbed the same way, recursively;
-    * the entire omp `:custom_provider` spec is a launch option, not recovery
-      state. Its URL and arbitrary headers can carry credentials as well as its
-      API key, whether supplied as a keyword list or a map;
-    * each `:services` spec loses `:env` and `:files` (see `scrub_services/1`).
-
-  Every other option is kept as is: a reattached session rebuilds itself from
-  what is left.
+  Built-in sessions retain only the agent, control protocol and runtime
+  bounds. The handle, not the session options, identifies the target.
+  Custom adapters can need additional data to resume. Their options retain
+  unknown keys, but lose `secret_keys/0` and service environments and files.
+  Do not put secrets in custom options or callback arguments.
 
       iex> CrowdControl.Store.scrub_opts(api_key: "sk-real", timeout: 5000)
       [timeout: 5000]
@@ -269,20 +307,78 @@ defmodule CrowdControl.Store do
       [backend: {MyBackend, provider: {MyProvider, region: "eu"}}, timeout: 5000]
   """
   @spec scrub_opts(keyword()) :: keyword()
-  def scrub_opts(opts) when is_list(opts) do
-    opts
-    |> Keyword.drop(secret_keys())
-    |> Enum.map(&scrub_entry/1)
-  end
-
+  def scrub_opts(opts) when is_list(opts), do: scrub_opts(opts, nil)
   def scrub_opts(other), do: other
 
-  defp scrub_entry({key, {module, config}})
-       when key in [:backend, :provider] and is_atom(module) and is_list(config),
-       do: {key, {module, scrub_opts(config)}}
+  defp scrub_opts(opts, fallback) do
+    {backend, config} = adapter(opts[:backend] || fallback)
+    {provider, _} = adapter(config[:provider] || opts[:provider])
+    agent = opts[:agent] || config[:agent]
 
-  defp scrub_entry({:services, specs}) when is_list(specs), do: {:services, scrub_services(specs)}
-  defp scrub_entry(entry), do: entry
+    custom_agent? =
+      agent not in [
+        nil,
+        :claude,
+        :claude_code,
+        :open_code,
+        :opencode,
+        :omp,
+        CrowdControl.Agent.ClaudeCode,
+        CrowdControl.Agent.Omp
+      ]
+
+    custom_provider? = backend == Backend.Sandboxd and provider not in [nil | @providers]
+    plugin? = custom_agent? or custom_provider?
+
+    opts
+    |> pin_agent(backend, agent)
+    |> scrub_level(backend in @backends and not plugin?, plugin?)
+  end
+
+  # Older sessions could rely on the executable name for agent inference.
+  defp pin_agent(opts, backend, agent) do
+    cond do
+      backend not in @backends or opts[:agent] != nil -> opts
+      agent != nil -> Keyword.put(opts, :agent, agent)
+      opts[:executable] -> Keyword.put(opts, :agent, CrowdControl.Agent.resolve(opts))
+      true -> opts
+    end
+  end
+
+  defp adapter({module, config}) when is_list(config), do: {module, config}
+  defp adapter(module), do: {module, []}
+
+  defp scrub_level(opts, builtin?, plugin?) do
+    kept =
+      if builtin? do
+        # omp also calls its launch-only hook paths :hooks. Only a callback
+        # map is part of the running control protocol.
+        for {key, value} <- opts,
+            key in @session_keys,
+            key != :hooks or is_map(value),
+            key != :provider or not is_binary(value),
+            do: {key, value}
+      else
+        Keyword.drop(opts, secret_keys())
+      end
+
+    Enum.map(kept, fn
+      {:backend, {module, config}} when is_atom(module) and is_list(config) ->
+        {:backend, {module, scrub_level(config, module in @backends and not plugin?, plugin?)}}
+
+      {:provider, {module, config}} when module in @providers and is_list(config) ->
+        {:provider, {module, Keyword.take(config, [:project, :zone])}}
+
+      {:provider, {module, config}} when is_atom(module) and is_list(config) ->
+        {:provider, {module, scrub_level(config, false, true)}}
+
+      {:services, specs} when is_list(specs) ->
+        {:services, scrub_services(specs)}
+
+      entry ->
+        entry
+    end)
+  end
 
   @doc """
   Strip `:env` and `:files` from each service spec in a `:services` list.
@@ -301,7 +397,7 @@ defmodule CrowdControl.Store do
   def scrub_services(specs) when is_list(specs), do: Enum.map(specs, &scrub_service/1)
 
   defp scrub_service(%CrowdControl.Service{} = service), do: %{service | env: %{}, files: []}
-  defp scrub_service(spec) when is_map(spec), do: Map.drop(spec, [:env, :files])
+  defp scrub_service(spec) when is_map(spec), do: Map.drop(spec, [:env, :files, "env", "files"])
   defp scrub_service(spec), do: spec
 
   @doc """
@@ -313,28 +409,47 @@ defmodule CrowdControl.Store do
   """
   @spec scrub_record(t()) :: t()
   def scrub_record(record) do
-    %{record | opts: scrub_opts(record.opts), handle: scrub_stored_handle(record.handle)}
+    %{
+      record
+      | opts: scrub_opts(record.opts, record.backend),
+        handle: scrub_stored_handle(record.handle)
+    }
   end
 
-  defp scrub_stored_handle(%{__struct__: CrowdControl.Backend.Sandboxd} = handle) do
+  defp scrub_stored_handle(%{__struct__: Backend.Sandboxd} = handle) do
     %{
       handle
-      | config: scrub_opts(handle.config),
+      | endpoint: nil,
+        config: Keyword.take(handle.config, [:max_inflight_bytes]),
         provider_handle: scrub_stored_handle(handle.provider_handle)
     }
   end
 
   defp scrub_stored_handle(%{__struct__: module} = handle)
-       when module in [
-              CrowdControl.Backend.Docker,
-              CrowdControl.Backend.Kubernetes,
-              CrowdControl.Provider.Compose,
-              CrowdControl.Provider.Docker,
-              CrowdControl.Provider.Gce
-            ],
-       do: %{handle | config: scrub_opts(handle.config)}
+       when module in [Backend.Kubernetes, Backend.Docker, Provider.Compose, Provider.Docker],
+       do: module.scrub(handle)
+
+  # Migration must also work on a node without the optional provider installed.
+  defp scrub_stored_handle(%{__struct__: Provider.Gce} = handle) do
+    endpoint = Map.get(handle, :api_endpoint_id) || legacy_endpoint_id(handle.config)
+
+    handle
+    |> Map.put(:api_endpoint_id, endpoint)
+    |> Map.put(:config, [])
+    |> Map.put(:tunnel, nil)
+  end
 
   defp scrub_stored_handle(handle), do: handle
+
+  defp legacy_endpoint_id(config) do
+    url =
+      case config[:gce_config] do
+        %{base_url: url} -> url
+        _ -> config[:base_url]
+      end
+
+    if is_binary(url), do: :crypto.hash(:sha256, url)
+  end
 
   @doc """
   Mint a new session key.

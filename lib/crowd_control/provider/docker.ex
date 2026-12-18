@@ -83,6 +83,7 @@ defmodule CrowdControl.Provider.Docker do
   alias CrowdControl.Backend.Docker.HostConfig
   alias CrowdControl.Backend.Sandboxd.API, as: AgentAPI
   alias CrowdControl.Provider
+  alias CrowdControl.Provider.Docker.Resources
   alias CrowdControl.Provider.Endpoint
   alias CrowdControl.ReqAdapter
   alias CrowdControl.Store
@@ -95,6 +96,7 @@ defmodule CrowdControl.Provider.Docker do
     :container_id,
     :daemon_id,
     :network_name,
+    :network_id,
     :image,
     :session_key,
     :owner,
@@ -107,6 +109,7 @@ defmodule CrowdControl.Provider.Docker do
           container_id: String.t() | nil,
           daemon_id: binary() | nil,
           network_name: String.t() | nil,
+          network_id: String.t() | nil,
           image: String.t() | nil,
           session_key: String.t() | nil,
           owner: String.t() | nil,
@@ -137,7 +140,7 @@ defmodule CrowdControl.Provider.Docker do
       }
 
       case CrowdControl.Volume.normalize(opts, [handle.capture_path]) do
-        {:ok, _mounts} -> start(handle, egress)
+        {:ok, mounts} -> start(handle, egress, mounts, Provider.token(session_key))
         {:error, reason} -> {:error, {:docker, reason}}
       end
     end
@@ -149,29 +152,30 @@ defmodule CrowdControl.Provider.Docker do
   # the container — silently, since release/1 returns :ok either way. Each step
   # therefore hands the *updated* handle to the next, and rollback is called
   # from the scope that knows what exists.
-  defp start(handle, egress) do
+  defp start(handle, egress, mounts, token) do
     case create_network(handle, egress) do
-      {:ok, _} -> create_and_start(handle)
-      {:error, reason} -> {:error, reason}
+      {:ok, id} -> create_and_start(%{handle | network_id: id}, mounts, token)
+      {:error, reason, nil} -> {:error, reason}
+      {:error, reason, id} -> rollback(%{handle | network_id: id}, reason)
     end
   end
 
-  defp create_and_start(handle) do
-    case create_container(handle) do
-      {:ok, id} -> start_and_verify(%{handle | container_id: id})
-      {:error, reason} -> rollback(handle, reason)
+  defp create_and_start(handle, mounts, token) do
+    case create_container(handle, mounts, token) do
+      {:ok, id} -> start_and_verify(%{handle | container_id: id}, token)
+      {:error, reason, id} -> rollback(%{handle | container_id: id}, reason)
     end
   end
 
-  defp start_and_verify(handle) do
+  defp start_and_verify(handle, token) do
     case start_container(handle) do
-      :ok -> verify_health(handle)
+      :ok -> verify_health(handle, token)
       {:error, reason} -> rollback(handle, reason)
     end
   end
 
-  defp verify_health(handle) do
-    case await_endpoint(handle) do
+  defp verify_health(handle, token) do
+    case await_endpoint(handle, token) do
       {:ok, endpoint} -> {:ok, handle, endpoint}
       {:error, reason} -> rollback(handle, reason)
     end
@@ -194,13 +198,7 @@ defmodule CrowdControl.Provider.Docker do
       }
       |> put_egress_options(egress)
 
-    case API.request(handle.config, :post, "/networks/create", json: body) do
-      {:ok, response} -> {:ok, response}
-      # A network left behind by a crashed run is reusable: same name, same
-      # labels, same posture, and release/1 removes it either way.
-      {:error, {:docker, {:http_status, 409, _}}} -> {:ok, :exists}
-      {:error, reason} -> {:error, reason}
-    end
+    Resources.create(handle.config, :network, handle.network_name, body)
   end
 
   # enable_ip_masquerade=false is the entire :no_nat mechanism, and its limits
@@ -211,20 +209,20 @@ defmodule CrowdControl.Provider.Docker do
     Map.put(body, "Options", %{"com.docker.network.bridge.enable_ip_masquerade" => "false"})
   end
 
-  defp create_container(handle) do
+  defp create_container(handle, mounts, token) do
     port_key = "#{handle.agent_port}/tcp"
 
     body =
       %{
         "Image" => handle.image,
         "ExposedPorts" => %{port_key => %{}},
-        "Env" => agent_env(handle),
+        "Env" => agent_env(handle, token),
         "Labels" => labels(handle),
         "HostConfig" =>
           handle.config
           |> HostConfig.build(
-            network_mode: handle.network_name,
-            volumes: CrowdControl.Volume.normalize!(handle.config, [handle.capture_path])
+            network_mode: handle.network_id,
+            volumes: mounts
           )
           |> Map.put("PortBindings", %{
             # HostIp is mandatory, not cosmetic: omitting it yields TWO
@@ -232,18 +230,11 @@ defmodule CrowdControl.Provider.Docker do
             # the agent port to the network rather than to the host.
             port_key => [%{"HostIp" => "127.0.0.1", "HostPort" => "0"}]
           }),
-        "NetworkingConfig" => %{"EndpointsConfig" => %{handle.network_name => %{}}}
+        "NetworkingConfig" => %{"EndpointsConfig" => %{handle.network_id => %{}}}
       }
       |> maybe_put("User", handle.config[:user])
 
-    case API.request(handle.config, :post, "/containers/create",
-           params: [name: handle.network_name],
-           json: body
-         ) do
-      {:ok, %{"Id" => id}} -> {:ok, id}
-      {:ok, other} -> {:error, {:docker, {:unexpected_create_response, other}}}
-      {:error, reason} -> {:error, reason}
-    end
+    Resources.create(handle.config, :container, handle.network_name, body)
   end
 
   # The agent's own configuration, through the create API's first-class Env
@@ -252,9 +243,9 @@ defmodule CrowdControl.Provider.Docker do
   # from *outside* the container, so an agent bound to the container's own
   # loopback would never receive it. Non-routability is the network's job, and
   # the binding is loopback-only on the host side.
-  defp agent_env(handle) do
+  defp agent_env(handle, token) do
     base = [
-      {"CC_SANDBOXD_TOKEN", Provider.token(handle.session_key)},
+      {"CC_SANDBOXD_TOKEN", token},
       {"CC_SANDBOXD_PORT", to_string(handle.agent_port)},
       {"CC_SANDBOXD_BIND", "0.0.0.0"},
       {"CC_SANDBOXD_CAPTURE", handle.capture_path}
@@ -296,23 +287,24 @@ defmodule CrowdControl.Provider.Docker do
   def reconnect(%__MODULE__{container_id: nil}), do: {:error, {:docker, :not_provisioned}}
 
   def reconnect(%__MODULE__{} = handle) do
-    with {:ok, endpoint} <- await_endpoint(handle) do
+    with {:ok, handle} <- API.pin_recovery_host(handle),
+         {:ok, endpoint} <- await_endpoint(handle, Provider.token(handle.session_key)) do
       {:ok, handle, endpoint}
     end
   end
 
-  defp await_endpoint(handle) do
+  defp await_endpoint(handle, token) do
     with {:ok, host_port} <- read_host_port(handle),
-         endpoint = endpoint(handle, host_port),
+         endpoint = endpoint(handle, host_port, token),
          :ok <- AgentAPI.await_health(endpoint, ready_timeout(handle)) do
       {:ok, endpoint}
     end
   end
 
-  defp endpoint(handle, host_port) do
+  defp endpoint(handle, host_port, token) do
     %Endpoint{
       base_url: "http://127.0.0.1:#{host_port}",
-      token: Provider.token(handle.session_key),
+      token: token,
       req_options: ReqAdapter.req_options(handle.config[:req_adapter])
     }
   end
@@ -364,9 +356,7 @@ defmodule CrowdControl.Provider.Docker do
   def release(%__MODULE__{} = handle) do
     # Container first: a network DELETE fails with 403 while a container is
     # still attached to it.
-    delete_container(handle)
-    delete_network(handle)
-    :ok
+    with :ok <- delete_container(handle), do: delete_network(handle)
   end
 
   defp delete_container(%__MODULE__{container_id: nil}), do: :ok
@@ -382,21 +372,27 @@ defmodule CrowdControl.Provider.Docker do
         :ok
 
       {:error, reason} ->
-        Logger.warning("sandboxd container destroy failed for #{short(id)}: #{inspect(reason)}")
-        :ok
+        Logger.warning("sandboxd container destroy failed for #{short(id)}")
+        {:error, reason}
     end
   end
 
   defp delete_network(%__MODULE__{network_name: nil}), do: :ok
 
   defp delete_network(%__MODULE__{network_name: name} = handle) do
-    case API.request(handle.config, :delete, "/networks/#{name}") do
-      {:ok, _} -> :ok
-      {:error, {:docker, {:not_found, _}}} -> :ok
-      {:error, reason} -> Logger.warning("sandboxd network destroy failed: #{inspect(reason)}")
-    end
+    target = Map.get(handle, :network_id) || name
 
-    :ok
+    case API.request(handle.config, :delete, "/networks/#{target}") do
+      {:ok, _} ->
+        :ok
+
+      {:error, {:docker, {:not_found, _}}} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("sandboxd network destroy failed")
+        {:error, reason}
+    end
   end
 
   # --- list_live / age_ms / scrub ---
@@ -469,11 +465,7 @@ defmodule CrowdControl.Provider.Docker do
 
   @impl true
   def scrub(%__MODULE__{} = handle) do
-    # The handle carries the opts it was acquired with, which can include
-    # :api_key, :session_token and :env. Store records are written to disk and
-    # outlive the VM, and reconnecting needs none of it — the container already
-    # holds the environment it was started with.
-    %{handle | config: API.scrub_config(handle.config)}
+    API.scrub_handle(handle)
   end
 
   # --- Private ---

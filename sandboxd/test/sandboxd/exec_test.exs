@@ -177,6 +177,39 @@ defmodule Sandboxd.ExecTest do
       assert {:error, :already_executed} = Exec.exec("/bin/echo", ["two"], %{})
     end
 
+    test "a restart during a silent command consumes the slot and finalizes the stream" do
+      :ok = Exec.exec("/bin/cat", [], %{})
+      stop_supervised!(Exec)
+      start_supervised!(Exec)
+
+      assert {:error, :already_executed} = Exec.exec("/bin/echo", ["two"], %{})
+
+      assert %{started: true, alive: false, bytes: 0, error: "execution_interrupted"} =
+               Exec.status()
+
+      assert Capture.status().final
+    end
+
+    test "a legacy nonempty capture cannot be reused after upgrade" do
+      stop_supervised!(Exec)
+      :ok = Capture.append("legacy")
+      start_supervised!(Exec)
+
+      assert {:error, :already_executed} = Exec.exec("/bin/echo", ["two"], %{})
+      assert captured() == "legacy"
+    end
+
+    test "a completed zero-output command retains its exit status on Exec restart" do
+      :ok = Exec.exec("/bin/sh", ["-c", "exit 7"], %{})
+      await_final()
+      assert %{exit_status: 7} = Exec.status()
+      stop_supervised!(Exec)
+      start_supervised!(Exec)
+
+      assert %{started: true, alive: false, bytes: 0, exit_status: 7} = Exec.status()
+      assert {:error, :already_executed} = Exec.exec("/bin/echo", ["two"], %{})
+    end
+
     test "refusal stands after the first CLI exits" do
       :ok = Exec.exec("/bin/echo", ["one"], %{})
       await_final()
@@ -212,6 +245,37 @@ defmodule Sandboxd.ExecTest do
       # An unfinalized capture leaves every streaming client parked on a process
       # that can never write again.
       assert Capture.status().final
+    end
+  end
+
+  describe "terminal capture errors" do
+    test "a write error terminates a live child and cannot turn into successful EOF" do
+      # A real fd opened read-only fails every write on macOS as well as Linux.
+      :sys.replace_state(Capture, fn state ->
+        File.close(state.io)
+        %{state | io: File.open!(state.path, [:read, :raw, :binary])}
+      end)
+
+      :ok = Exec.exec("/bin/cat", [], %{})
+      :ok = Exec.write("not captured")
+      await_final()
+
+      assert %{alive: false, bytes: 0, exit_status: nil, error: "capture_write_failed"} =
+               Exec.status()
+
+      assert {:error, :not_started} = Exec.write("again")
+      stop_supervised!(Exec)
+      start_supervised!(Exec)
+      assert %{error: "capture_write_failed"} = Exec.status()
+    end
+
+    test "a reader crash stops the CLI rather than leaving a live but deaf process" do
+      :ok = Exec.exec("/bin/cat", [], %{})
+      %{reader: reader, proc: proc} = :sys.get_state(Exec)
+      Process.exit(reader, :kill)
+      await_final()
+      assert %{alive: false, error: "reader_failed", exit_status: nil} = Exec.status()
+      refute NetRunner.Process.alive?(proc)
     end
   end
 

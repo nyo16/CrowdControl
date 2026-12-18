@@ -38,15 +38,17 @@ defmodule CrowdControl.Store.DETS do
   @impl GenServer
   def init(opts) do
     Process.flag(:trap_exit, true)
-    path = resolve_path(opts)
+    path = opts[:path] || Application.get_env(:crowd_control, :store_path) || default_path()
 
     args = [file: to_charlist(path), type: :set, auto_save: 1_000]
 
     # Direct table users do not pass through this GenServer. Keep the public
     # name unopened until migration finishes, including on a supervisor restart:
     # a concurrent checkpoint must never be overwritten by an older cursor.
-    with {:ok, private} <- :dets.open_file(make_ref(), args),
-         :ok <- restrict_permissions(path),
+    with :ok <- ensure_directory(Path.dirname(path)),
+         :ok <- restrict_existing(path),
+         {:ok, private} <- :dets.open_file(make_ref(), args),
+         :ok <- File.chmod(path, 0o600),
          :ok <- scrub_existing(private, :dets.first(private)),
          :ok <- :dets.close(private),
          {:ok, @table} <- :dets.open_file(@table, args) do
@@ -79,8 +81,7 @@ defmodule CrowdControl.Store.DETS do
   @impl CrowdControl.Store
   def put(session_id, record) do
     :ok = :dets.insert(@table, {session_id, record})
-    _ = :dets.sync(@table)
-    :ok
+    :ok = :dets.sync(@table)
   end
 
   @impl CrowdControl.Store
@@ -94,8 +95,7 @@ defmodule CrowdControl.Store.DETS do
   @impl CrowdControl.Store
   def delete(session_id) do
     :ok = :dets.delete(@table, session_id)
-    _ = :dets.sync(@table)
-    :ok
+    :ok = :dets.sync(@table)
   end
 
   @impl CrowdControl.Store
@@ -113,34 +113,38 @@ defmodule CrowdControl.Store.DETS do
   @spec default_path() :: Path.t()
   def default_path, do: Path.join(System.tmp_dir!(), "crowd_control_sessions.dets")
 
-  # Session records are not secret by design -- `Session` scrubs credentials
-  # before persisting -- but they still carry session ids, prompt-adjacent
-  # buffered output, and sandbox handles. On a shared host the default location
-  # is a world-readable temp dir, so lock the file down to its owner.
-  #
+  # The parent may be a shared directory (including System.tmp_dir!/0).
+  # Restrict only directories this process actually created, not an existing
+  # ancestor or one a concurrent creator won the race to make.
   # sobelow_skip ["Traversal.FileModule"]
-  defp restrict_permissions(path) do
-    _ = File.chmod(Path.dirname(path), 0o700)
+  defp ensure_directory(dir) do
+    case create_directory(dir) do
+      {:error, :enoent} ->
+        with :ok <- ensure_directory(Path.dirname(dir)), do: create_directory(dir)
 
-    case File.chmod(path, 0o600) do
-      :ok ->
-        :ok
-
-      {:error, reason} ->
-        Logger.warning("Could not restrict permissions on #{path}: #{inspect(reason)}")
-        :ok
+      result ->
+        result
     end
   end
 
   # sobelow_skip ["Traversal.FileModule"]
-  defp resolve_path(opts) do
-    path =
-      opts[:path] || Application.get_env(:crowd_control, :store_path) || default_path()
+  defp create_directory(dir) do
+    case File.mkdir(dir) do
+      :ok -> File.chmod(dir, 0o700)
+      {:error, :eexist} -> :ok
+      error -> error
+    end
+  end
 
-    path
-    |> Path.dirname()
-    |> File.mkdir_p!()
-
-    path
+  # Restrict an old table before DETS can repair it. A new table is empty
+  # until chmod succeeds and migration has completed.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp restrict_existing(path) do
+    case File.lstat(path) do
+      {:ok, %{type: :regular}} -> File.chmod(path, 0o600)
+      {:ok, _} -> {:error, :not_regular}
+      {:error, :enoent} -> :ok
+      error -> error
+    end
   end
 end

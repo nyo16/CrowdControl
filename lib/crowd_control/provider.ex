@@ -57,7 +57,8 @@ defmodule CrowdControl.Provider do
   `CrowdControl.Session` calls `destroy/1` from both `handle_cast(:eof, _)` and
   `terminate/2`, and both can run for one session. A `404` from the substrate
   means the sandbox is gone, which is precisely what the caller asked for.
-  Returning an error there turns a tidy shutdown into a crash.
+  Return `:ok` in that case. Report incomplete teardown as `{:error, reason}`
+  so the session's cleanup record survives for the reaper to retry.
 
   ### 3. The endpoint is never persisted
 
@@ -154,8 +155,16 @@ defmodule CrowdControl.Provider do
   """
   @callback reconnect(handle()) :: {:ok, handle(), Endpoint.t()} | {:error, term()}
 
+  @doc """
+  Close ephemeral transport resources without destroying the sandbox.
+
+  Called when a rebuilt endpoint fails authentication or a reader detaches.
+  Implement this for providers that open a tunnel or own other local resources.
+  """
+  @callback disconnect(handle()) :: :ok
+
   @doc "Destroy the sandbox. Must be idempotent; already-gone is success."
-  @callback release(handle()) :: :ok
+  @callback release(handle()) :: :ok | {:error, term()}
 
   @doc """
   Every sandbox this provider can still see, owner-scoped.
@@ -209,7 +218,7 @@ defmodule CrowdControl.Provider do
   """
   @callback scrub(handle()) :: handle()
 
-  @optional_callbacks age_ms: 1, scrub: 1, list_inventory: 1
+  @optional_callbacks age_ms: 1, scrub: 1, list_inventory: 1, disconnect: 1
 
   @doc """
   Resolve the `:provider` option into `{module, opts}`.

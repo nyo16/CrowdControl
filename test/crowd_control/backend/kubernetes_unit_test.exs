@@ -613,8 +613,14 @@ defmodule CrowdControl.Backend.KubernetesUnitTest do
     end
 
     test "a terminated pod is :terminal" do
-      for phase <- ["Succeeded", "Failed", "Pending"] do
+      for phase <- ["Succeeded", "Failed"] do
         assert Kubernetes.liveness(handle_for(%{"status" => %{"phase" => phase}})) == :terminal
+      end
+    end
+
+    test "an indeterminate or pending phase does not prove termination" do
+      for phase <- ["Pending", "Unknown", nil] do
+        assert Kubernetes.liveness(handle_for(%{"status" => %{"phase" => phase}})) == :unknown
       end
     end
 
@@ -899,16 +905,16 @@ defmodule CrowdControl.Backend.KubernetesUnitTest do
       # give-up reason opaque, which is the failure mode G1 is about.
       parent = self()
       deadline = System.monotonic_time(:millisecond) + 150
+      ref = make_ref()
 
       waiter =
         spawn(fn ->
-          state =
-            Kubernetes.wait_until(%{parent: parent, inflight: 0, last_stderr: nil}, deadline)
-
-          send(parent, {:returned, state})
+          state = %{parent: parent, inflight: 0, last_stderr: nil, frame_ref: ref}
+          send(parent, {:returned, Kubernetes.wait_until(state, deadline)})
         end)
 
-      send(waiter, {:stderr, "tail: can't open '/var/log/cc/out.jsonl'\n"})
+      send(waiter, {ref, {:stderr, "tail: can't open '/var/log/cc/out.jsonl'\n"}})
+      send(waiter, {make_ref(), {:stderr, "stale channel"}})
 
       assert_receive {:returned, state}, 2_000
       assert state.last_stderr =~ "tail: can't open"

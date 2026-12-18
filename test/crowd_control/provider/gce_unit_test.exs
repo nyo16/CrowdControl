@@ -323,21 +323,57 @@ defmodule CrowdControl.Provider.GceUnitTest do
   end
 
   describe "acquire rollback (blocker: a leaked spot VM billing forever)" do
-    test "a failed insert still deletes the instance" do
-      # insert_and_wait also fails when the *operation poll* timed out, which
-      # happens with a VM already created and billing. The name is derived
-      # before the insert precisely so this delete can always be issued.
+    test "a rejected insert never deletes an existing VM" do
+      for status <- [400, 403, 409] do
+        {config, stub} =
+          GcpReqStub.new(fn {:post, @instances} ->
+            {status, GcpReqStub.error(status, "rejected")}
+          end)
+
+        assert {:error, {:gce, {:http_status, ^status, _}}} =
+                 Gce.acquire(acquire_opts(config, []))
+
+        assert GcpReqStub.calls(stub) == [{:post, @instances}]
+      end
+    end
+
+    test "an ambiguous insert cannot delete a previous attempt with the same session and owner" do
+      previous = metadata(insert_body())
+
       {config, stub} =
         GcpReqStub.new(fn
           {:post, @instances} -> {500, GcpReqStub.error(500, "backend error")}
-          {:delete, @instance_path} -> {200, GcpReqStub.operation()}
+          {:get, @instance_path} -> {200, GcpReqStub.instance(@instance, metadata: previous)}
         end)
 
-      assert {:error, {:gce, {:http_status, 500, _}}} = Gce.acquire(acquire_opts(config, []))
+      assert {:error, {:gce, {:http_status, 500, _}}} =
+               Gce.acquire(acquire_opts(config, metadata: Map.take(previous, ["cc-acquire-id"])))
+
+      assert GcpReqStub.calls(stub) == [{:post, @instances}, {:get, @instance_path}]
+    end
+
+    test "a lost insert response rolls back the VM carrying this attempt's marker" do
+      {:ok, ref} = Agent.start_link(fn -> nil end)
+
+      {config, stub} =
+        GcpReqStub.new(fn
+          {:post, @instances} ->
+            %Req.TransportError{reason: :timeout}
+
+          {:get, @instance_path} ->
+            [body] = ref |> Agent.get(& &1) |> GcpReqStub.bodies()
+            {200, GcpReqStub.instance(@instance, metadata: metadata(body))}
+
+          {:delete, @instance_path} ->
+            {200, GcpReqStub.operation()}
+        end)
+
+      Agent.update(ref, fn _ -> stub end)
+      assert {:error, {:gce, {:transport, _}}} = Gce.acquire(acquire_opts(config, []))
       assert {:delete, @instance_path} in GcpReqStub.calls(stub)
     end
 
-    test "an operation that completes with an error deletes the instance" do
+    test "a failed operation is not evidence that this attempt owns an instance" do
       {config, stub} =
         GcpReqStub.new(fn
           {:post, @instances} ->
@@ -353,7 +389,7 @@ defmodule CrowdControl.Provider.GceUnitTest do
       assert {:error, {:gce, {:operation_failed, "ZONE_RESOURCE_POOL_EXHAUSTED"}}} =
                Gce.acquire(acquire_opts(config, []))
 
-      assert {:delete, @instance_path} in GcpReqStub.calls(stub)
+      refute {:delete, @instance_path} in GcpReqStub.calls(stub)
     end
 
     test "an instance that never reaches RUNNING is deleted" do
@@ -541,17 +577,15 @@ defmodule CrowdControl.Provider.GceUnitTest do
       {config, _stub} =
         GcpReqStub.new(fn {:delete, _} -> %Req.TransportError{reason: :econnrefused} end)
 
-      assert :ok = Gce.release(handle(gce_config: config))
+      assert {:error, {:gce, {:transport, _}}} = Gce.release(handle(gce_config: config))
     end
 
     test "is a no-op for a handle that never got an instance" do
       assert :ok = Gce.release(%Gce{})
     end
 
-    test "cannot fail loudly even with an unusable client config" do
-      # Session calls release/1 from paths that must all complete. A VM that
-      # outlives us is bounded by maxRunDuration rather than permanent.
-      assert :ok = Gce.release(handle(gce_config: :not_a_config))
+    test "reports an unusable client config so cleanup can be retried" do
+      assert {:error, {:gce, {:bad_config, _}}} = Gce.release(handle(gce_config: :not_a_config))
     end
   end
 
@@ -656,6 +690,18 @@ defmodule CrowdControl.Provider.GceUnitTest do
   end
 
   describe "scrub/1 (blocker: a live GCP credential in a Store record on disk)" do
+    test "a changed project or API endpoint cannot redirect a direct reconnect" do
+      {config, _stub} = GcpReqStub.new(&never_called/1)
+      original = handle(gce_config: config)
+
+      for changed <- [
+            %{original | project: "other-project"},
+            %{original | api_endpoint_id: :crypto.hash(:sha256, "https://other.test")}
+          ] do
+        assert {:error, {:gce, :target_mismatch}} = Gce.reconnect(changed)
+      end
+    end
+
     test "keeps exactly the five fields that name the resource" do
       {config, _stub} = GcpReqStub.new(&never_called/1)
 

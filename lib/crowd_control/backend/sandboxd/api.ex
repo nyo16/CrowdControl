@@ -17,6 +17,9 @@ defmodule CrowdControl.Backend.Sandboxd.API do
     * `{:sandboxd, :already_executed}` — `409` from `POST /v1/exec`. One exec
       per sandbox lifetime.
     * `{:sandboxd, :not_started}` — `409` from `POST /v1/stdin` before any exec.
+    * `{:sandboxd, :invalid_status}` — malformed or inconsistent status.
+    * `{:sandboxd, :stream_limit_unsupported}` — a cap was requested but the
+      daemon does not advertise enforcement. No command was launched.
     * `{:sandboxd, {:conflict, error}}` — any other `409`.
     * `{:sandboxd, {:http_status, status, message}}` — anything else non-2xx.
     * `{:sandboxd, {:transport, reason}}` — the connection failed.
@@ -65,7 +68,9 @@ defmodule CrowdControl.Backend.Sandboxd.API do
           alive: boolean(),
           exit_status: integer() | nil,
           bytes: non_neg_integer(),
-          started: boolean()
+          started: boolean(),
+          error: String.t() | nil,
+          capabilities: [String.t()]
         }
 
   @doc """
@@ -129,17 +134,35 @@ defmodule CrowdControl.Backend.Sandboxd.API do
   `POST /v1/exec`. Env travels in the JSON **body**, never in argv or a query
   string, and is never logged.
   """
-  @spec exec(Endpoint.t(), String.t(), [String.t()], %{optional(String.t()) => String.t()}) ::
+  @spec exec(Endpoint.t(), String.t(), [String.t()], map(), non_neg_integer() | nil) ::
           :ok | {:error, term()}
-  def exec(%Endpoint{} = endpoint, executable, args, env) do
+  def exec(%Endpoint{} = endpoint, executable, args, env, limit \\ nil) do
     body = %{"executable" => executable, "args" => args, "env" => env}
 
-    case request(endpoint, :post, "/v1/exec", json: body) do
-      {:ok, %{"ok" => true}} -> :ok
-      {:ok, body} -> {:error, {:sandboxd, {:unexpected_body, body}}}
-      {:error, reason} -> {:error, reason}
+    with {:ok, body} <- with_limit(endpoint, body, limit) do
+      case request(endpoint, :post, "/v1/exec", json: body) do
+        {:ok, %{"ok" => true}} -> :ok
+        {:ok, body} -> {:error, {:sandboxd, {:unexpected_body, body}}}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
+
+  # Older v1 agents ignore unknown exec fields. Negotiate *before* launching,
+  # not by checking an acknowledgement after an uncapped CLI has started.
+  defp with_limit(_endpoint, body, nil), do: {:ok, body}
+
+  defp with_limit(endpoint, body, limit) when is_integer(limit) and limit >= 0 do
+    with {:ok, status} <- status(endpoint) do
+      if "max_stream_bytes" in status.capabilities do
+        {:ok, Map.put(body, "max_stream_bytes", limit)}
+      else
+        {:error, {:sandboxd, :stream_limit_unsupported}}
+      end
+    end
+  end
+
+  defp with_limit(_, _, _), do: {:error, {:sandboxd, :invalid_stream_limit}}
 
   @doc "`POST /v1/stdin`, base64-encoded so arbitrary bytes survive JSON."
   @spec write(Endpoint.t(), iodata()) :: :ok | {:error, term()}
@@ -163,23 +186,53 @@ defmodule CrowdControl.Backend.Sandboxd.API do
   def status(%Endpoint{} = endpoint, wait_ms \\ 0) do
     opts = [params: [wait_ms: wait_ms], timeout: wait_ms + @default_timeout]
 
-    case request(endpoint, :get, "/v1/status", opts) do
-      {:ok, %{"alive" => alive, "bytes" => bytes} = body} ->
-        {:ok,
-         %{
-           alive: alive,
-           bytes: bytes,
-           exit_status: body["exit_status"],
-           started: body["started"] || false
-         }}
-
-      {:ok, body} ->
-        {:error, {:sandboxd, {:unexpected_body, body}}}
-
-      {:error, reason} ->
-        {:error, reason}
+    with {:ok, body} <- request(endpoint, :get, "/v1/status", opts) do
+      decode_status(body)
     end
   end
+
+  defp decode_status(
+         %{
+           "alive" => alive,
+           "started" => started,
+           "bytes" => bytes,
+           "exit_status" => exit_status
+         } = body
+       )
+       when is_integer(bytes) and bytes >= 0 do
+    capabilities = Map.get(body, "capabilities", [])
+
+    status = %{
+      alive: alive,
+      started: started,
+      bytes: bytes,
+      exit_status: exit_status,
+      error: body["error"],
+      capabilities: capabilities
+    }
+
+    if valid_execution?(status) and is_list(capabilities) and
+         Enum.all?(capabilities, &is_binary/1) do
+      {:ok, status}
+    else
+      {:error, {:sandboxd, :invalid_status}}
+    end
+  end
+
+  defp decode_status(_), do: {:error, {:sandboxd, :invalid_status}}
+
+  defp valid_execution?(%{started: false, alive: false, bytes: 0, exit_status: nil, error: nil}),
+    do: true
+
+  defp valid_execution?(%{started: true, alive: true, exit_status: nil, error: nil}), do: true
+
+  defp valid_execution?(%{started: true, alive: false, exit_status: code, error: nil}),
+    do: is_integer(code) or is_nil(code)
+
+  defp valid_execution?(%{started: true, alive: false, exit_status: nil, error: error}),
+    do: is_binary(error) and error != ""
+
+  defp valid_execution?(_), do: false
 
   @doc """
   `GET /v1/stream?offset=N` as an `into: :self` response.
@@ -192,8 +245,8 @@ defmodule CrowdControl.Backend.Sandboxd.API do
 
   ## `:receive_timeout` is the silent-sandbox watchdog
 
-  It is the *only* thing that turns "container is up, agent answers nothing,
-  ever" into an `:eof` — nothing else in the stack notices, because the
+  It turns "container is up, agent answers nothing, ever" into a retriable
+  transport failure — nothing else in the stack notices, because the
   connection stays open and no bytes are owed. When it fires, `Req` delivers a
   normal `{:error, %Finch.TransportError{reason: :timeout}}` message rather than
   raising, so the reader's existing error path handles it.
@@ -216,9 +269,15 @@ defmodule CrowdControl.Backend.Sandboxd.API do
       |> Req.request()
 
     case result do
-      {:ok, %{status: status} = resp} when status in 200..299 -> {:ok, resp}
-      {:ok, %{status: status, body: body}} -> {:error, http_error(status, body)}
-      {:error, reason} -> {:error, {:sandboxd, transport_reason(reason)}}
+      {:ok, %{status: status} = resp} when status in 200..299 ->
+        {:ok, resp}
+
+      {:ok, %{status: status, body: body} = resp} ->
+        if is_struct(body, Req.Response.Async), do: Req.cancel_async_response(resp)
+        {:error, http_error(status, body)}
+
+      {:error, reason} ->
+        {:error, {:sandboxd, transport_reason(reason)}}
     end
   end
 

@@ -55,7 +55,9 @@ defmodule Sandboxd.Application do
     # The token is not logged, and neither is anything derived from it.
     Logger.info("sandboxd listening on #{:inet.ntoa(ip)}:#{port}, capture #{capture}")
 
-    Supervisor.start_link(children, strategy: :one_for_one, name: Sandboxd.Supervisor)
+    # Never let a live CLI continue behind a replacement capture writer. Exec
+    # restores the one-shot record before a new listener can accept requests.
+    Supervisor.start_link(children, strategy: :rest_for_one, name: Sandboxd.Supervisor)
   end
 
   defp token! do

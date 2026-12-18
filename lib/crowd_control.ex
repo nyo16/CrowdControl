@@ -11,7 +11,7 @@ defmodule CrowdControl do
   """
 
   alias CrowdControl.{Backend, Fleet, RateLimit, Result, Retry, Session, Telemetry}
-  alias CrowdControl.Session.Control
+  alias CrowdControl.Session.{Collectors, Control}
 
   defmodule Seen do
     @moduledoc false
@@ -21,7 +21,7 @@ defmodule CrowdControl do
 
     alias CrowdControl.{RateLimit, Result}
 
-    defstruct results: %{}, costs: %{}, rate_limits: %{}, answered: MapSet.new()
+    defstruct [:tag, results: %{}, costs: %{}, rate_limits: %{}, answered: MapSet.new()]
 
     def result(seen, pid, msg) do
       %{seen | results: Map.put(seen.results, pid, msg), answered: MapSet.put(seen.answered, pid)}
@@ -133,22 +133,19 @@ defmodule CrowdControl do
   @doc """
   Wait for all sessions to produce a result message.
 
-  Subscribes to each session and collects `{:result, _, _}` messages.
+  Collects `{:result, _, _}` messages through a temporary subscription,
+  without consuming or changing the caller's own subscriptions.
   Returns a list of `{session_pid, result_message}` tuples in the order of
   `sessions`, or `{:timeout, partial_results}` if the deadline is reached
   first.
 
-  A session that broadcasts a terminal message instead of a result -- it
-  exited, expired, or hit `:line_too_large` -- is dropped from the wait set
-  rather than waited out, since it can never produce one. Such a session is
-  simply absent from the returned list, so the list can be shorter than
-  `sessions`.
+  A session that dies or broadcasts a terminal message instead of a result
+  is dropped from the wait set. Such a session is absent from the returned
+  list, so the list can be shorter than `sessions`.
 
-  Results are matched by turn. `Session.subscribe/1` replays history, so a
-  session already carrying a finished turn would otherwise hand the collector
-  that old result the instant it attached -- returning stale data for a turn
-  still in flight. Each session's `Session.current_turn/1` is read *before*
-  subscribing, and only results stamped with that turn or later are accepted.
+  Each session reports its current turn when the collector subscribes. Only
+  results stamped with that turn or later are accepted. The current turn's
+  result remains available even with `max_messages: 0`.
 
   ## Options
 
@@ -168,12 +165,14 @@ defmodule CrowdControl do
           | {:budget_exceeded, [{session(), result_message()}]}
   def collect(sessions, timeout \\ 60_000, opts \\ []) do
     budget = budget!(Keyword.validate!(opts, [:budget_usd]))
-    waiting = Map.new(sessions, &{&1, current_turn(&1)})
-    Enum.each(sessions, &Session.subscribe/1)
-    deadline = System.monotonic_time(:millisecond) + timeout
 
-    {status, seen} = collect_from(waiting, deadline, budget, %Seen{})
-    outcome(status, seen, sessions)
+    Collectors.with_sessions(sessions, fn tag ->
+      waiting = Map.new(sessions, &{&1, 0})
+      deadline = System.monotonic_time(:millisecond) + timeout
+
+      {status, seen} = collect_from(waiting, deadline, budget, %Seen{tag: tag})
+      outcome(status, seen, sessions)
+    end)
   end
 
   defp budget!(opts) do
@@ -192,29 +191,23 @@ defmodule CrowdControl do
   defp outcome(:done, seen, sessions), do: Seen.results(seen, sessions)
   defp outcome(status, seen, sessions), do: {status, Seen.results(seen, sessions)}
 
-  # A session that dies between the read and the subscribe is handled by the
-  # terminal-message branch in collect_from/4; treat it as turn 0 here
-  # rather than crashing the collector.
-  defp current_turn(session) do
-    Session.current_turn(session)
-  catch
-    :exit, _ -> 0
-  end
-
   # `waiting` maps each session still owed a result to the first turn that
   # counts; the caller has already subscribed to all of them. Returns
   # `{:done | :timeout | :budget_exceeded, seen}`.
   defp collect_from(waiting, _deadline, _budget, seen) when map_size(waiting) == 0,
     do: {:done, seen}
 
-  defp collect_from(waiting, deadline, budget, seen) do
+  defp collect_from(waiting, deadline, budget, %Seen{tag: tag} = seen) do
     wait =
       if deadline == :infinity,
         do: :infinity,
         else: max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
-      {:crowd_control, pid, {:result, _, map} = msg}
+      {^tag, pid, {:turn, turn}} when is_map_key(waiting, pid) ->
+        collect_from(Map.put(waiting, pid, turn), deadline, budget, seen)
+
+      {^tag, pid, {:result, _, map} = msg}
       when is_map_key(waiting, pid) and is_map(map) ->
         seen = Seen.cost(seen, pid, msg)
 
@@ -229,18 +222,14 @@ defmodule CrowdControl do
           do: {:budget_exceeded, seen},
           else: collect_from(waiting, deadline, budget, seen)
 
-      {:crowd_control, pid, {:rate_limit, _} = msg} when is_map_key(waiting, pid) ->
+      {^tag, pid, {:rate_limit, _} = msg} when is_map_key(waiting, pid) ->
         collect_from(waiting, deadline, budget, Seen.rate_limit(seen, pid, msg))
 
-      # Terminal for this session: it can never produce a result now, so stop
-      # waiting on it instead of burning the whole deadline. wait_for_result/2
-      # already short-circuits on these; collect/2 did not, which left
-      # run_many/2 blocked for the full 60s on any session that errored.
-      {:crowd_control, pid, {terminal, _}} when terminal in [:exit, :error, :timeout] ->
+      {^tag, pid, {terminal, _}} when terminal in [:exit, :error, :timeout] ->
         collect_from(Map.delete(waiting, pid), deadline, budget, seen)
 
-      {:crowd_control, _pid, _other} ->
-        collect_from(waiting, deadline, budget, seen)
+      {^tag, _ref, :process, pid, _reason} ->
+        collect_from(Map.delete(waiting, pid), deadline, budget, seen)
     after
       wait -> {:timeout, seen}
     end
@@ -312,8 +301,9 @@ defmodule CrowdControl do
     with {:ok, session} <- start_session(opts) do
       # `retry_on` is the caller's code: whatever it does, the session stops.
       try do
-        Session.subscribe(session)
-        run_attempt(session, prompt, opts, retry, 0, {0, nil})
+        Collectors.with_sessions([session], fn tag ->
+          run_attempt({session, tag}, prompt, opts, retry, 0, {1, nil})
+        end)
       after
         try do
           Session.stop(session)
@@ -325,8 +315,8 @@ defmodule CrowdControl do
   end
 
   # The last argument is `{first turn that counts, latest rate limit seen}`.
-  defp run_attempt(session, prompt, opts, retry, attempt, {from_turn, rate_limit}) do
-    {result, rate_limit} = wait_for_result(session, run_deadline(opts), from_turn, rate_limit)
+  defp run_attempt({session, _tag} = watch, prompt, opts, retry, attempt, {from_turn, rate_limit}) do
+    {result, rate_limit} = wait_for_result(watch, run_deadline(opts), from_turn, rate_limit)
 
     with %Retry{max_retries: max} when attempt < max <- retry,
          {:result, _, _} <- result,
@@ -336,7 +326,7 @@ defmodule CrowdControl do
       Process.sleep(delay)
 
       case resend(session, prompt) do
-        {:ok, turn} -> run_attempt(session, prompt, opts, retry, attempt + 1, {turn, rate_limit})
+        {:ok, turn} -> run_attempt(watch, prompt, opts, retry, attempt + 1, {turn, rate_limit})
         {:error, _} -> result
       end
     else
@@ -449,12 +439,12 @@ defmodule CrowdControl do
 
     with {:ok, sessions} <- start_sessions(opts_list) do
       try do
-        waiting = Map.new(sessions, &{&1, current_turn(&1)})
-        Enum.each(sessions, &Session.subscribe/1)
-
-        policy = %{retry: retry, budget: budget, timeout: round_timeout}
-        {status, seen} = run_round(waiting, prompt, policy, 0, %Seen{})
-        outcome(status, seen, sessions)
+        Collectors.with_sessions(sessions, fn tag ->
+          waiting = Map.new(sessions, &{&1, 0})
+          policy = %{retry: retry, budget: budget, timeout: round_timeout}
+          {status, seen} = run_round(waiting, prompt, policy, 0, %Seen{tag: tag})
+          outcome(status, seen, sessions)
+        end)
       after
         stop_all(sessions)
       end
@@ -527,40 +517,43 @@ defmodule CrowdControl do
   # unbounded under a steady stream of intermediate messages). Results of a
   # turn before `from_turn` are skipped; the latest rate limit is returned
   # with the outcome, for the retry delay.
-  defp wait_for_result(session, deadline, from_turn, rate_limit) do
+  defp wait_for_result({session, tag} = watch, deadline, from_turn, rate_limit) do
     wait =
       if deadline == :infinity,
         do: :infinity,
         else: max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
-      {:crowd_control, ^session, {:result, _, map} = msg} ->
+      {^tag, ^session, {:turn, turn}} ->
+        wait_for_result(watch, deadline, turn, rate_limit)
+
+      {^tag, ^session, {:result, _, map} = msg} ->
         if Map.get(map, "turn", from_turn) >= from_turn,
           do: {msg, rate_limit},
-          else: wait_for_result(session, deadline, from_turn, rate_limit)
+          else: wait_for_result(watch, deadline, from_turn, rate_limit)
 
-      {:crowd_control, ^session, {:rate_limit, _} = msg} ->
+      {^tag, ^session, {:rate_limit, _} = msg} ->
         rate_limit =
           case RateLimit.from_event(msg) do
             {:ok, latest} -> latest
             :error -> rate_limit
           end
 
-        wait_for_result(session, deadline, from_turn, rate_limit)
+        wait_for_result(watch, deadline, from_turn, rate_limit)
 
-      {:crowd_control, ^session, {:exit, _status}} ->
+      {^tag, _ref, :process, ^session, _reason} ->
         {{:error, :session_exited}, rate_limit}
 
-      {:crowd_control, ^session, {:error, _reason} = err} ->
+      {^tag, ^session, {:exit, _status}} ->
+        {{:error, :session_exited}, rate_limit}
+
+      {^tag, ^session, {:error, _reason} = err} ->
         {err, rate_limit}
 
       # The session hit its own expiry, interrupt grace included: the turn's
       # timeout, from the caller's perspective.
-      {:crowd_control, ^session, {:timeout, _}} ->
+      {^tag, ^session, {:timeout, _}} ->
         {{:error, :timeout}, rate_limit}
-
-      {:crowd_control, ^session, _other} ->
-        wait_for_result(session, deadline, from_turn, rate_limit)
     after
       wait -> {{:error, :timeout}, rate_limit}
     end

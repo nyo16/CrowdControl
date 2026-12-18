@@ -135,10 +135,11 @@ Two operational notes:
 
 * Without `:path` (or `config :crowd_control, :store_path`, which is read when the
   tuple carries no `:path`) it opens under `System.tmp_dir!()`, which on a shared host is
-  world-readable. The file is chmod'ed to its owner on open, and a failure to do so
-  logs a warning rather than refusing to start. Records are not secret by design —
-  credentials are stripped before persisting — but they still carry session ids,
-  prompt-adjacent buffered output, and sandbox handles. Set `:path` in production.
+  world-readable. Set `:path` in a trusted directory in production. The store
+  restricts newly created directories to `0700` and the table to `0600`, and
+  refuses to open if it cannot do so. It never changes an existing directory's
+  permissions. Treat the file as sensitive: records can contain buffered output,
+  control requests, session ids, and sandbox handles.
 * It is **node-local durable, not distributed**. Two nodes pointing at two
   different DETS files each see only their own sessions, which is why sandbox
   ownership is enforced by *label* rather than by store contents. Callers wanting a
@@ -165,39 +166,35 @@ put the raw owner somewhere unconstrained (a Kubernetes annotation, GCE instance
 metadata) and a sha256 prefix in a label for the server-side selector. The reaper's
 local re-check compares **raw** owners exactly, so both gates stay honest.
 
-### Nothing credential-bearing is persisted
+### Credentials and recovery
 
-Two mechanisms, applied on the way to the store — the opts once, when the session
-starts (`Session.persisted_opts/2`), the handle on every write (`Session.persist/1`):
+Built-in sessions retain the agent, control callbacks, deadlines and limits,
+not the launch command, initial prompt, environment, settings or service
+specifications. Handles retain the resource identifiers, service references,
+paths and runtime options required to reconnect or tear down. They do not
+store the sandboxd endpoint, a loaded kubeconfig, GCE token providers
+(including static tokens), request headers, or transport closures.
 
-* `CrowdControl.Store.scrub_opts/1` drops every key in
-  `CrowdControl.Store.secret_keys/0` — `:api_key`, `:oauth_token`, `:session_token`,
-  `:env`, `:proxy_token`, `:auth_token`, `:sandboxd_secret`, `:gce_config`, and
-  the entire omp `:custom_provider` launch spec (including its URL and headers).
-  This applies inside `backend: {module, config}` and `provider: {module, config}`
-  tuples too. Every `:services` spec keeps its shape
-  without `:env` and `:files`, which is exactly where a proxy's upstream key or a
-  database password lives. Nothing about reattaching a session needs any of it:
-  the sandbox already holds whatever environment it was started with.
-* `CrowdControl.Backend.scrub/2` delegates to the backend's (and then the
-  provider's) `scrub/1` for the handle. `Backend.Sandboxd` drops the endpoint
-  wholesale; `Provider.Gce` retains only recovery identifiers and the API endpoint fingerprint;
-  `Backend.Docker`, `Backend.Kubernetes`, `Provider.Docker` and `Provider.Compose`
-  run their handle's config through `scrub_opts/1`.
+Supply current credentials to the reaper for the **same target**. Keep the
+same Docker daemon, Kubernetes API server and namespace, or GCE endpoint,
+project and zone. A stored fingerprint is for matching an inventory; it is
+not a replacement for the connection configuration. An old record without a
+provable target cannot establish that a sandbox is absent.
 
-Two entries in `secret_keys/0` are there for reasons worth naming.
-`:sandboxd_secret` is normally read from application config rather than passed in
-opts — but a caller *may* pass it, and a stray copy in a persisted record would
-defeat the entire point of deriving the agent token instead of storing it.
-`:gce_config` is not a secret by name, which is exactly why it needs naming: it
-holds a `%GcpCompute.Config{}` carrying a live token-provider argument.
+Custom adapters can require additional options. `Store.scrub_opts/1` strips
+known credential keys from their options, including nested backend/provider
+tuples and service environments and files. Keep secrets out of other plugin
+options and callback arguments. A custom backend or provider must scrub its
+own handle. Look up credentials at runtime instead.
 
-### Upgrading stores written before 0.5.2
+### Upgrading existing stores
 
-Restart the node on 0.5.2. ETS records disappear on a node restart. DETS
+Restart on the updated version. ETS records disappear on a node restart. DETS
 rewrites affected records before exposing the table; session keys, cursors,
-owners and control state are preserved. **Rotate any OAuth token, gateway
-key or header credential supplied to affected remote sessions.** A rewritten
+owners and control state are preserved. **Revoke or rotate credentials that
+older records may contain**, including GCE access tokens, Kubernetes tokens
+and client keys, request headers, service credentials, OAuth tokens and
+gateway keys. Replace credentials in runtime configuration too. A rewritten
 DETS object is not secure erasure: restrict access to the old file, backups
 and snapshots, and retire those copies under your retention policy.
 
@@ -239,13 +236,13 @@ test hook.
 
 ### What it reconciles, and in which direction
 
-For each configured backend, `list_live/1` is compared against `Store.all/0` —
-filtered to records whose `:backend` is *that* module and whose `:owner` is *this*
-owner.
+The reaper snapshots `Store.all/0` before listing any sandboxes. It compares each
+inventory with records for that backend and owner. A checkpoint written during
+discovery cannot be pruned because an earlier listing missed it.
 
 ```mermaid
 graph TD
-    START["sweep: list_live/1 per configured backend"]
+    START["snapshot records, then list each configured inventory"]
     ERR["error?"]
     SKIP["skip this backend<br/>warn, skipped + 1<br/>nothing destroyed, nothing pruned"]
     JOIN["join live handles to stored records<br/>on crowd_control.session"]
@@ -285,6 +282,12 @@ graph TD
 
 A sweep returns `%{reattached:, destroyed:, pruned:, skipped:, swept:}`.
 
+Before destroying a sandbox, the reaper claims its session key and reads the store
+again. It leaves the sandbox alone if a session holds the key, an orphan now has a
+record for this backend and owner, or a stale candidate's record changed. The
+claim lasts through teardown and record deletion. It only coordinates processes
+on this node: run a single reconciler per owner when sharing a store across nodes.
+
 `:swept` counts objects *beside* the sandbox. A backend that creates objects before
 its sandbox — `Backend.Kubernetes` with `:services` — can leave them behind with no
 sandbox for `list_live/1` to report, so it exports `sweep_orphans/1`, and each sweep
@@ -308,7 +311,7 @@ becomes invisible there while its Pod object or exited container lives on foreve
 Deleting only the record made the leak permanent *and* unobservable, because the
 record was the last thing that knew the sandbox existed.
 
-So `prune_stale/3` destroys **before** deleting. That ordering is safe rather than
+So the reaper destroys **before** deleting. That ordering is safe rather than
 merely useful: `c:CrowdControl.Backend.destroy/1` is contractually idempotent and
 treats an already-gone resource as success, so the common case (the substrate really
 is gone) costs one `404` per stale record. And it cannot destroy a *starting*
@@ -371,6 +374,8 @@ sequenceDiagram
     App->>Sub: start DynamicSupervisor
     App->>Reaper: start, boot sweep sent out-of-band
 
+    Reaper->>Store: snapshot records before discovery
+    Store-->>Reaper: records grouped by backend and owner
     Reaper->>BE: list_live/1, owner-scoped
     BE->>SBX: enumerate
     SBX-->>BE: handles
@@ -379,10 +384,9 @@ sequenceDiagram
     alt list_live errored
         Reaper->>Reaper: warn, skipped + 1, destroy nothing
     else live handles returned
-        Reaper->>Store: all/0, filtered to this backend and owner
-        Store-->>Reaper: records with byte_offset and buffer
-
-        Reaper->>Sub: start_reattached(record) with the fresh handle
+        Reaper->>Sub: recover the key with the fresh handle
+        Sub->>Store: read the record after claiming the key
+        Store-->>Sub: latest byte_offset and buffer
         Sub->>BE: reattach/2 then reconnect/1 rebuilds the endpoint
         BE->>SBX: derive token from session_key, GET /v1/health
         SBX-->>BE: 200
@@ -425,8 +429,9 @@ predate the restart. What it keeps from the record is the cursor.
 
 ### What fails closed
 
-* **A rotated `:sandboxd_secret`.** The re-derived token no longer matches, health
-  answers `401`, and reattach fails with `{:error, {:sandboxd, :unauthorized}}`. No
+* **A rotated `:sandboxd_secret`.** Health is public. The re-derived token no longer
+  matches, so authenticated `GET /v1/status` answers `401` and reattach fails with
+  `{:error, {:sandboxd, :unauthorized}}` before any reader starts. No
   retry loop with a wrong credential. This is the intended trade against a live
   credential at rest in DETS.
 * **`backend.reattach/2` failing.** `Session.init/1` returns `{:stop, reason}`, the
@@ -624,11 +629,17 @@ session receiving `:eof`:
 
 * `Kubernetes reader giving up after N consecutive reconnects: …` — the
   reconnect-at-`byte_offset` path exhausted its budget;
-* `Kubernetes reader stopped: …` and `Docker reader stopped: …` and
-  `sandboxd reader stopped: …` — a terminal transport failure.
+* `Kubernetes reader stopped: …` and `Docker reader stopped: …` — a terminal
+  transport failure.
 
 The session ends. Whether that is a lost result depends on whether the CLI had
 finished, which the log line cannot know — so alarm on the rate, not the instance.
+
+**Sandboxd transport errors.** A lost stream resumes from the last delivered
+byte; a lost status poll retries only that poll. Neither replays the command or
+stdin. If those retries fail, the session reports an error and detaches, leaving
+the sandbox and cursor for reattachment. The sandbox may still be running and
+billable. Configure the reaper or reattach explicitly.
 
 **`Reaper: failed to reattach <key>: <reason>`.** The sandbox is alive and billed;
 this node cannot talk to it. Retried next sweep, so a single occurrence is a blip.
@@ -670,8 +681,8 @@ silent, keep-alives included, for that long, and subscribers got
 tool that runs silent for longer than the setting (a build, a test suite), in
 which case raise it.
 
-**`Could not restrict permissions on <path>`** from `Store.DETS`. The store is
-running with a file it could not lock down to its owner. On a shared host, fix it.
+**`:dets_open_failed`** from `Store.DETS`. Check that the service account
+owns the regular table file and can create and restrict its storage directory.
 
 ### Baseline, do not alarm
 

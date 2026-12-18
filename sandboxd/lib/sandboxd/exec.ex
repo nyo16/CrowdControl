@@ -15,6 +15,11 @@ defmodule Sandboxd.Exec do
   it would interleave two output streams behind one cursor. If you want another
   process, take another sandbox.
 
+  A sibling `.exec` file is created exclusively **before** launching, even
+  for a command that never writes stdout. On completion it holds only the
+  outcome and byte count. A restart without a complete outcome fails closed:
+  the CLI may have run, so its slot is spent and its capture is final.
+
   ## Env never enters argv
 
   `ps` works inside the sandbox, and the code running there is model-driven and
@@ -55,7 +60,8 @@ defmodule Sandboxd.Exec do
           alive: boolean(),
           exit_status: integer() | nil,
           bytes: non_neg_integer(),
-          started: boolean()
+          started: boolean(),
+          error: String.t() | nil
         }
 
   # --- Client ---
@@ -68,16 +74,26 @@ defmodule Sandboxd.Exec do
   @doc """
   Start the CLI. Returns `{:error, :already_executed}` on the second call.
   """
-  @spec exec(String.t(), [String.t()], %{optional(String.t()) => String.t()}) ::
-          :ok | {:error, term()}
-  def exec(executable, args, env)
-      when is_binary(executable) and is_list(args) and is_map(env) do
-    GenServer.call(__MODULE__, {:exec, executable, args, env}, 30_000)
+  @spec exec(String.t(), [String.t()], map(), non_neg_integer() | nil) :: :ok | {:error, term()}
+  def exec(executable, args, env, limit \\ nil)
+      when is_binary(executable) and is_list(args) and is_map(env) and
+             (is_nil(limit) or (is_integer(limit) and limit >= 0)) do
+    GenServer.call(__MODULE__, {:exec, executable, args, env, limit}, 30_000)
   end
+
+  @doc false
+  def capture_read_failed, do: GenServer.call(__MODULE__, :capture_read_failed, 10_000)
 
   @doc "Append `data` to the CLI's stdin."
   @spec write(binary()) :: :ok | {:error, term()}
-  def write(data) when is_binary(data), do: GenServer.call(__MODULE__, {:write, data})
+  def write(data) when is_binary(data) do
+    # A full stdin pipe can block indefinitely. Exec must still be able to
+    # stop the child on capture failure or shutdown while the write parks.
+    case GenServer.call(__MODULE__, :proc) do
+      nil -> {:error, :not_started}
+      proc -> safe_call(fn -> NetRunner.Process.write(proc, data) end, {:error, :closed})
+    end
+  end
 
   @doc "Liveness, exit status, and total captured bytes."
   @spec status() :: status()
@@ -100,141 +116,183 @@ defmodule Sandboxd.Exec do
     # dying takes the only exec supervisor in the sandbox with it — and the
     # capture is never finalized, leaving every streaming client parked.
     Process.flag(:trap_exit, true)
-    {:ok, %{proc: nil, reader: nil, exit_status: nil, started: false, env_dir: nil}}
+    marker = Capture.path() <> ".exec"
+    {started, status, error} = restore(marker, Capture.bytes())
+    if started, do: Capture.finalize()
+
+    {:ok,
+     %{
+       marker: marker,
+       proc: nil,
+       reader: nil,
+       env_dir: nil,
+       started: started,
+       exit_status: status,
+       error: error
+     }}
   end
 
   @impl true
-  def handle_call({:exec, _executable, _args, _env}, _from, %{started: true} = state) do
+  def handle_call({:exec, _, _, _, _}, _from, %{started: true} = state) do
     {:reply, {:error, :already_executed}, state}
   end
 
-  @impl true
-  def handle_call({:exec, executable, args, env}, _from, state) do
-    scrub = release_scrub(System.get_env())
-    {cmd, cmd_args, env_dir} = wrap_with_env(executable, args, env, scrub)
+  def handle_call({:exec, executable, args, env, limit}, _from, state) do
+    case File.write(state.marker, "running", [:exclusive, :sync]) do
+      :ok ->
+        launch(%{state | started: true}, executable, args, env, limit)
 
-    case NetRunner.Process.start_link(cmd, cmd_args) do
-      {:ok, proc} ->
-        # Reading is a blocking loop in a separate process, exactly as
-        # CrowdControl.Backend.Local's reader is. It funnels every byte through
-        # Capture.append/1, which is what makes waiter notification possible.
-        parent = self()
-        reader = spawn_link(fn -> reader_loop(proc, parent) end)
-
-        Logger.info("exec started: #{executable} (#{length(args)} args)")
-        {:reply, :ok, %{state | proc: proc, reader: reader, started: true, env_dir: env_dir}}
+      {:error, :eexist} ->
+        {:reply, {:error, :already_executed}, state}
 
       {:error, reason} ->
-        cleanup_env_dir(env_dir)
-        Logger.error("exec failed to start: #{inspect(reason)}")
-        {:reply, {:error, reason}, state}
+        {:reply, {:error, {:claim_failed, reason}}, state}
     end
   end
 
-  @impl true
-  def handle_call({:write, _data}, _from, %{proc: nil} = state) do
-    {:reply, {:error, :not_started}, state}
-  end
+  def handle_call(:proc, _from, state), do: {:reply, state.proc, state}
 
-  @impl true
-  def handle_call({:write, data}, _from, state) do
-    {:reply, safe_call(fn -> NetRunner.Process.write(state.proc, data) end, {:error, :closed}),
-     state}
+  def handle_call(:capture_read_failed, _from, state) do
+    {:reply, :ok, fail(state, "capture_read_failed")}
   end
 
   @impl true
   def handle_call(:status, _from, state) do
     {:reply,
      %{
-       alive: alive?(state),
+       # Keep reporting live until stdout is drained, not just until the OS
+       # process exits: the last chunk may still be on its way to Capture.
+       alive: is_pid(state.proc),
        exit_status: state.exit_status,
        bytes: Capture.bytes(),
-       started: state.started
+       started: state.started,
+       error: state.error
      }, state}
   end
 
   @impl true
+  def handle_call(:shutdown, _from, %{proc: nil} = state), do: {:reply, :ok, state}
+
   def handle_call(:shutdown, _from, state) do
-    {:reply, :ok, terminate_child(state)}
-  end
-
-  # The reader hit EOF or the process exited: record the status and finalize the
-  # capture so a streaming client stops waiting for bytes that will never come.
-  @impl true
-  def handle_info({:cli_exit, status}, state) do
-    Capture.finalize()
-    {:noreply, %{state | exit_status: status, proc: nil}}
+    {:reply, :ok, finish(state, stop_child(state.proc), nil)}
   end
 
   @impl true
+  def handle_info({:reader_result, pid, {:ok, status}}, %{reader: pid} = state) do
+    {:noreply, finish(state, status, nil)}
+  end
+
+  def handle_info({:reader_result, pid, {:error, error}}, %{reader: pid} = state) do
+    {:noreply, fail(state, error)}
+  end
+
   def handle_info({:EXIT, pid, _reason}, %{reader: pid} = state) do
-    # Reader died without reporting an exit (its own crash, or the NetRunner
-    # process going away underneath it). Finalize anyway: a client hanging on a
-    # stream that can never advance is strictly worse than a missing status.
-    Capture.finalize()
-    {:noreply, %{state | reader: nil}}
+    {:noreply, fail(state, "reader_failed")}
   end
 
-  @impl true
-  def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
-
-  @impl true
   def handle_info(_msg, state), do: {:noreply, state}
 
   @impl true
   def terminate(_reason, state) do
-    _ = terminate_child(state)
-    :ok
+    # Leave the running marker intact: interruption is not a clean exit.
+    stop_child(state.proc)
+    cleanup_env_dir(state.env_dir)
   end
 
   # --- Private ---
 
-  defp reader_loop(proc, parent) do
-    # safe_call, because NetRunner.Process.read/1 is a GenServer.call: a dead
-    # NetRunner process raises an :exit here, and reporting :cli_exit is far
-    # better than crashing and relying on the {:EXIT, reader, _} fallback.
-    case safe_call(fn -> NetRunner.Process.read(proc) end, {:error, :down}) do
-      {:ok, data} ->
-        Capture.append(data)
-        reader_loop(proc, parent)
+  defp restore(marker, bytes) do
+    case File.read(marker) do
+      {:error, :enoent} when bytes == 0 ->
+        {false, nil, nil}
 
-      :eof ->
-        status = safe_call(fn -> NetRunner.Process.await_exit(proc, 5_000) end, :timeout)
-        send(parent, {:cli_exit, exit_status(status)})
+      {:ok, contents} ->
+        case Jason.decode(contents) do
+          {:ok, %{"bytes" => ^bytes, "exit_status" => status, "error" => error}}
+          when (is_nil(status) or is_integer(status)) and (is_nil(error) or is_binary(error)) ->
+            {true, status, error}
 
-      {:error, _reason} ->
-        send(parent, {:cli_exit, nil})
+          _ ->
+            {true, nil, "execution_interrupted"}
+        end
+
+      # Includes nonempty captures from a pre-marker release.
+      {:error, _} ->
+        {true, nil, "execution_interrupted"}
     end
   end
 
-  defp exit_status({:ok, status}), do: status
-  defp exit_status(_), do: nil
+  defp launch(state, executable, args, env, limit) do
+    scrub = release_scrub(System.get_env())
+    {cmd, cmd_args, env_dir} = wrap_with_env(executable, args, env, scrub)
 
-  defp alive?(%{proc: nil}), do: false
-  defp alive?(%{proc: proc}), do: safe_call(fn -> NetRunner.Process.alive?(proc) end, false)
+    case NetRunner.Process.start_link(cmd, cmd_args) do
+      {:ok, proc} ->
+        parent = self()
+        reader = spawn_link(fn -> send(parent, {:reader_result, self(), read(proc, limit)}) end)
+        Logger.info("exec started: #{executable} (#{length(args)} args)")
+        {:reply, :ok, %{state | proc: proc, reader: reader, env_dir: env_dir}}
 
-  defp terminate_child(%{proc: nil} = state) do
-    cleanup_env_dir(state.env_dir)
-    %{state | env_dir: nil}
+      {:error, reason} ->
+        cleanup_env_dir(env_dir)
+        {:reply, {:error, reason}, finish(state, nil, "exec_failed")}
+    end
   end
 
-  defp terminate_child(state) do
-    _ = safe_call(fn -> NetRunner.Process.kill(state.proc, :sigterm) end, :ok)
+  defp read(proc, remaining) do
+    case NetRunner.Process.read(proc) do
+      {:ok, data} ->
+        count = if is_nil(remaining), do: byte_size(data), else: min(byte_size(data), remaining)
 
-    status =
-      case safe_call(fn -> NetRunner.Process.await_exit(state.proc, 2_000) end, :timeout) do
-        {:ok, status} ->
-          status
+        case Capture.append(binary_part(data, 0, count)) do
+          :ok when count < byte_size(data) -> {:error, "stream_too_large"}
+          :ok -> read(proc, remaining && remaining - count)
+          {:error, _} -> {:error, "capture_write_failed"}
+        end
 
-        _ ->
-          _ = safe_call(fn -> NetRunner.Process.kill(state.proc, :sigkill) end, :ok)
-          _ = safe_call(fn -> NetRunner.Process.await_exit(state.proc, 2_000) end, :timeout)
-          nil
+      :eof ->
+        NetRunner.Process.await_exit(proc)
+
+      {:error, _} ->
+        {:error, "reader_failed"}
+    end
+  end
+
+  defp fail(state, error) do
+    stop_child(state.proc)
+    finish(state, nil, error)
+  end
+
+  defp finish(state, status, error) do
+    cleanup_env_dir(state.env_dir)
+    Capture.finalize()
+    result = Jason.encode!(%{bytes: Capture.bytes(), exit_status: status, error: error})
+
+    # Never unlink the claim. A torn write leaves an invalid record which
+    # restore/2 treats as interrupted, never as permission for a second exec.
+    {status, error} =
+      case File.write(state.marker, result, [:sync]) do
+        :ok -> {status, error}
+        {:error, _} -> {nil, error || "outcome_write_failed"}
       end
 
-    Capture.finalize()
-    cleanup_env_dir(state.env_dir)
-    %{state | proc: nil, env_dir: nil, exit_status: state.exit_status || status}
+    %{state | proc: nil, reader: nil, env_dir: nil, exit_status: status, error: error}
+  end
+
+  defp stop_child(nil), do: nil
+
+  defp stop_child(proc) do
+    _ = safe_call(fn -> NetRunner.Process.kill(proc, :sigterm) end, :ok)
+
+    case safe_call(fn -> NetRunner.Process.await_exit(proc, 2_000) end, :timeout) do
+      {:ok, status} ->
+        status
+
+      _ ->
+        _ = safe_call(fn -> NetRunner.Process.kill(proc, :sigkill) end, :ok)
+        _ = safe_call(fn -> NetRunner.Process.await_exit(proc, 2_000) end, :timeout)
+        nil
+    end
   end
 
   # The fixed names a release's boot script exports besides `RELEASE_*`.

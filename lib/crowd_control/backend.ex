@@ -46,8 +46,11 @@ defmodule CrowdControl.Backend do
   `c:start_reader/3` **must**:
 
     * deliver output as `GenServer.cast(session_pid, {:stdout_data, binary})`
-    * deliver end-of-stream as `GenServer.cast(session_pid, :eof)` — exactly
-      once, and also on transport error, so the session is never left hanging
+    * deliver end-of-stream exactly once as `GenServer.cast(session_pid, :eof)`.
+      A known terminal failure can instead cast `{:reader_error, reason}`.
+      When a recoverable reader loses its connection without evidence of
+      completion, cast `{:reader_disconnected, reason}` to leave the sandbox
+      and cursor for reattachment rather than treating the loss as EOF.
     * return a pid that is **linked to the calling process**, preserving the
       crash semantics of the original `spawn_link` reader: if the reader dies,
       the session dies with it rather than silently going deaf
@@ -58,6 +61,9 @@ defmodule CrowdControl.Backend do
   `handle_cast(:eof, _)` and `terminate/2`, and those can both run for a single
   session. It must also tolerate a handle whose underlying resource is already
   gone — a 404 from a remote API is success, not failure.
+  Return `:ok` only when teardown succeeded, including any dependent resources.
+  Return `{:error, reason}` for an incomplete teardown. For persistent sessions
+  the reaper can then retry cleanup without reattaching the CLI.
 
   ## Error normalization
 
@@ -70,8 +76,9 @@ defmodule CrowdControl.Backend do
   @typedoc """
   Backend-opaque session handle.
 
-  `Session` never inspects this. It must survive `:erlang.term_to_binary/1` if
-  the backend supports reattach, since `CrowdControl.Store` persists it.
+  `Session` never inspects this. For a reattachable backend the scrubbed
+  handle must survive `:erlang.term_to_binary/1` and retain the resource's
+  identity, including its original inventory. See `c:list_inventory/1`.
   """
   @type handle :: term()
 
@@ -106,6 +113,16 @@ defmodule CrowdControl.Backend do
   @callback start_reader(handle(), session_pid :: pid(), cursor()) ::
               {:ok, pid()} | {:error, term()}
 
+  @doc """
+  Opt in to byte acknowledgements from `CrowdControl.Session`.
+
+  When true, the reader receives `{:cc_ack, byte_size(data)}` after each
+  `{:stdout_data, data}` chunk is processed. The reader must consume these
+  messages, including while paused. Omit this callback for readers that
+  don't use acknowledgements; no messages will accumulate in their mailbox.
+  """
+  @callback reader_acks?() :: boolean()
+
   @doc "Write to the CLI's stdin."
   @callback write(handle(), iodata()) :: :ok | {:error, term()}
 
@@ -116,7 +133,7 @@ defmodule CrowdControl.Backend do
   @callback alive?(handle()) :: boolean()
 
   @doc "Tear down the sandbox. Must be idempotent — see the module doc."
-  @callback destroy(handle()) :: :ok
+  @callback destroy(handle()) :: :ok | {:error, term()}
 
   @doc """
   List sandboxes this backend currently has running.
@@ -125,6 +142,14 @@ defmodule CrowdControl.Backend do
   be scoped to this node's owner id — a global list would let one node reap
   another's sandboxes. Backends that cannot outlive their session return
   `{:ok, []}`.
+
+  Return a complete inventory or an error, never a partial success. Each
+  recoverable live handle must expose the binary `:session_key` supplied to
+  `c:provision/1` and identify the same sandbox for its entire lifetime.
+  Do not reuse keys. If the handle has an `:owner` field, it must contain
+  the exact owner, not a hash, a sanitized label, or `nil`. The reaper uses
+  the live handle with the stored cursor; include any resource-specific
+  paths needed to resume the original stream.
   """
   @callback list_live(opts :: keyword()) :: {:ok, [handle()]} | {:error, term()}
 
@@ -135,7 +160,8 @@ defmodule CrowdControl.Backend do
 
   The matcher accepts a persisted handle. Return `{:ok, handle}` only if this
   listing covers its original target; the returned handle must address that
-  target for teardown. It may use current credentials and is never persisted.
+  target for teardown. It may use current credentials but must preserve the
+  session key, owner and resource identity. It is never persisted.
   Return `:skip` for a different inventory, or `:live_only` to allow recovery
   on an unambiguous owned live key without allowing stale pruning.
 
@@ -145,6 +171,33 @@ defmodule CrowdControl.Backend do
   callback use `c:list_live/1` with `:live_only` matching.
   """
   @callback list_inventory(keyword()) :: {:ok, [handle()], inventory_matcher()} | {:error, term()}
+
+  @doc """
+  Whether a session can persist its handle and cursor for `c:reattach/2`.
+
+  Defaults to `false`: sessions do not write checkpoints. A backend that
+  returns `true` must also support discovery of its surviving sandboxes.
+  """
+  @callback reattachable?() :: boolean()
+
+  @doc """
+  Age of a live sandbox in milliseconds, or `nil` if unknown.
+
+  The reaper spares unstored sandboxes younger than `:reap_grace_ms` and
+  those whose age is unknown. Omitting this callback opts out of the age
+  check entirely. Implement it if provisioning can expose a sandbox before
+  its first checkpoint.
+  """
+  @callback age_ms(handle()) :: non_neg_integer() | nil
+
+  @doc """
+  Remove orphaned objects not covered by `c:list_live/1` and count them.
+
+  Optional; by default there is no additional sweep. The reaper calls this
+  only after a successful listing for these options. The backend must verify
+  ownership, absence of a live sandbox and a safe age before deleting objects.
+  """
+  @callback sweep_orphans(keyword()) :: {:ok, non_neg_integer()} | {:error, term()}
 
   @doc """
   Re-establish control of a sandbox that outlived its session.
@@ -171,7 +224,19 @@ defmodule CrowdControl.Backend do
   """
   @callback scrub(handle()) :: handle()
 
-  @optional_callbacks push_workspace: 2, pull_artifacts: 2, scrub: 1, list_inventory: 1
+  @optional_callbacks push_workspace: 2,
+                      pull_artifacts: 2,
+                      scrub: 1,
+                      list_inventory: 1,
+                      reattachable?: 0,
+                      age_ms: 1,
+                      sweep_orphans: 1,
+                      reader_acks?: 0
+
+  @doc false
+  def reader_acks?(module) do
+    function_exported?(module, :reader_acks?, 0) and module.reader_acks?()
+  end
 
   @doc false
   def list_inventory(module, opts) do

@@ -144,13 +144,14 @@ defmodule CrowdControl.Backend.Docker do
   require Logger
 
   alias CrowdControl.Backend.Docker.{API, Demux, HostConfig}
+  alias CrowdControl.Backend.FlowControl
   alias CrowdControl.Backend.Shell
   alias CrowdControl.Store
 
   @default_tee "/var/log/cc/out.jsonl"
   @default_fifo "/var/run/cc.fifo"
   @default_network "none"
-  @default_max_inflight 4 * 1024 * 1024
+
   defstruct [
     :container_id,
     :daemon_id,
@@ -173,6 +174,7 @@ defmodule CrowdControl.Backend.Docker do
           config: keyword()
         }
 
+  @impl true
   @doc false
   @spec reattachable?() :: true
   def reattachable?, do: true
@@ -184,6 +186,7 @@ defmodule CrowdControl.Backend.Docker do
     opts = API.pin_host(opts)
 
     with :ok <- ensure_req!(),
+         :ok <- FlowControl.validate(opts),
          :ok <- validate_network!(opts),
          {:ok, image} <- fetch_image(opts) do
       handle = %__MODULE__{
@@ -551,15 +554,18 @@ defmodule CrowdControl.Backend.Docker do
   # --- read / reattach ---
 
   @impl true
+  def reader_acks?, do: true
+
+  @impl true
   def start_reader(handle, session_pid, cursor), do: do_read(handle, session_pid, cursor)
 
   @impl true
   def reattach(%__MODULE__{container_id: id} = handle, _cursor) when is_binary(id) do
     # Confirm the container is still there before the caller commits to it; the
     # reader is started separately via start_reader/3.
-    case API.request(handle.config, :get, "/containers/#{id}/json") do
-      {:ok, _} -> {:ok, handle}
-      {:error, reason} -> {:error, reason}
+    with {:ok, handle} <- API.pin_recovery_host(handle),
+         {:ok, _} <- API.request(handle.config, :get, "/containers/#{id}/json") do
+      {:ok, handle}
     end
   end
 
@@ -569,6 +575,7 @@ defmodule CrowdControl.Backend.Docker do
   # differs, so this is written once.
   defp do_read(%__MODULE__{container_id: id} = handle, session_pid, cursor) when is_binary(id) do
     offset = Map.get(cursor, :byte_offset, 0)
+    parent = self()
 
     # The reader is spawn_linked per the Backend reader contract: if it dies,
     # the session must die with it rather than go silently deaf.
@@ -586,11 +593,12 @@ defmodule CrowdControl.Backend.Docker do
         reader_loop(%{
           handle: handle,
           session: session_pid,
+          parent: parent,
           offset: offset,
           demux: Demux.new(),
           inflight: 0,
           resp: nil,
-          max_inflight: handle.config[:max_inflight_bytes] || @default_max_inflight
+          max_inflight: FlowControl.limit(handle.config)
         })
       end)
 
@@ -601,8 +609,8 @@ defmodule CrowdControl.Backend.Docker do
 
   # Backpressure, the honest version.
   #
-  # net_runner's NIF read gives free backpressure; `Req into: :self` gives none
-  # -- chunks pile into the reader's mailbox whether or not Session keeps up.
+  # `Req into: :self` piles chunks into the reader's mailbox whether or not
+  # Session keeps up.
   # Req has no pause primitive, but it does have cancellation, and this
   # backend's read is *resumable by construction*: reading is just
   # `tail -c +<offset>` over the tee file. So "pause" is implemented as cancel,
@@ -654,10 +662,10 @@ defmodule CrowdControl.Backend.Docker do
   defp consume(state) do
     receive do
       {:cc_ack, bytes} ->
-        state |> ack(bytes) |> consume()
+        state |> FlowControl.ack(bytes) |> consume()
 
       {:EXIT, pid, reason} ->
-        on_exit_signal(state, pid, reason, &consume/1)
+        on_exit_signal(state, pid, reason)
 
       message ->
         case Req.parse_message(state.resp, message) do
@@ -682,7 +690,7 @@ defmodule CrowdControl.Backend.Docker do
 
     cond do
       :done in parts -> GenServer.cast(state.session, :eof)
-      state.inflight >= state.max_inflight -> pause(state)
+      FlowControl.full?(state) -> pause(state)
       true -> consume(state)
     end
   end
@@ -700,64 +708,21 @@ defmodule CrowdControl.Backend.Docker do
   defp deliver(state, data) do
     {payloads, demux} = Demux.feed(state.demux, data)
 
-    Enum.each(payloads, &GenServer.cast(state.session, {:stdout_data, &1}))
-
-    delivered = payloads |> Enum.map(&byte_size/1) |> Enum.sum()
-
-    %{
-      state
-      | demux: demux,
-        # The offset advances only by bytes actually handed to the session, so a
-        # resume never re-reads what was already delivered nor skips what was
-        # buffered mid-frame.
-        offset: state.offset + delivered,
-        inflight: state.inflight + delivered
-    }
+    Enum.reduce(payloads, %{state | demux: demux}, &FlowControl.deliver(&2, &1))
   end
 
-  defp ack(state, bytes), do: %{state | inflight: max(state.inflight - bytes, 0)}
-
-  # Over the watermark: drop the stream and wait for the session to catch up.
   defp pause(state) do
     _ = Req.cancel_async_response(state.resp)
-    await_drain(%{state | resp: nil})
-  end
-
-  defp await_drain(state) do
-    receive do
-      {:cc_ack, bytes} ->
-        state = ack(state, bytes)
-
-        # Resume at half the watermark rather than at zero, so a busy session
-        # does not thrash between cancel and re-open on every chunk.
-        if state.inflight <= div(state.max_inflight, 2) do
-          reader_loop(state)
-        else
-          await_drain(state)
-        end
-
-      {:EXIT, pid, reason} ->
-        on_exit_signal(state, pid, reason, &await_drain/1)
-
-      # An orphan chunk or a late :done from the cancelled request. There is no
-      # live response to parse it against, and the bytes are re-sent from
-      # `offset` when the stream reopens, so it is dropped.
-      _other ->
-        await_drain(state)
-    after
-      # The session went away or stopped acking; nothing left to read for.
-      60_000 ->
-        GenServer.cast(state.session, :eof)
-    end
+    %{state | resp: nil} |> FlowControl.await_drain() |> reader_loop()
   end
 
   # The session going away is not a failure and needs no :eof — there is nobody
   # left to tell. Anything else exiting abnormally is Req's own stream task
   # dying, which is a transport failure and must produce exactly one :eof.
-  defp on_exit_signal(state, pid, reason, continue) do
+  defp on_exit_signal(state, pid, reason) do
     cond do
-      pid == state.session -> :ok
-      reason == :normal -> continue.(state)
+      pid == state.parent -> :ok
+      reason == :normal -> consume(state)
       true -> fail(state, {:stream_task_exit, reason})
     end
   end
@@ -801,18 +766,14 @@ defmodule CrowdControl.Backend.Docker do
         :ok
 
       {:error, reason} ->
-        Logger.warning("Docker destroy failed for #{String.slice(id, 0, 12)}: #{inspect(reason)}")
-        :ok
+        Logger.warning("Docker destroy failed for #{String.slice(id, 0, 12)}")
+        {:error, reason}
     end
   end
 
   @impl true
   def scrub(%__MODULE__{} = handle) do
-    # The handle carries the config it was provisioned from, which may include
-    # :api_key and :session_token. Store records can be written to disk and
-    # outlive the VM, and reattaching needs none of this -- the container
-    # already holds whatever environment it was started with.
-    %{handle | config: API.scrub_config(handle.config)}
+    API.scrub_handle(handle)
   end
 
   @impl true
@@ -869,6 +830,7 @@ defmodule CrowdControl.Backend.Docker do
     }
   end
 
+  @impl true
   @doc """
   Milliseconds since the container was created, from its label.
 

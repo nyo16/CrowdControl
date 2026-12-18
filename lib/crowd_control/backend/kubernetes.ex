@@ -329,6 +329,8 @@ defmodule CrowdControl.Backend.Kubernetes do
   require Logger
 
   alias CrowdControl.Backend.Credentials
+  alias CrowdControl.Backend.FlowControl
+  alias CrowdControl.Backend.Kubernetes.Acquisition
   alias CrowdControl.Backend.Kubernetes.API
   alias CrowdControl.Backend.Kubernetes.Drain
   alias CrowdControl.Backend.Kubernetes.Files
@@ -343,7 +345,6 @@ defmodule CrowdControl.Backend.Kubernetes do
   @container "cc"
   @init_container "cc-init"
 
-  @default_max_inflight 4 * 1024 * 1024
   @default_provision_timeout 120_000
 
   # Past the provision window: `provision/1` spends at most one
@@ -371,10 +372,6 @@ defmodule CrowdControl.Backend.Kubernetes do
   # attach_stream/2 for why "since the last delivered byte" was the wrong
   # measure.
   @max_reconnects 5
-
-  # No @drain_timeout: backpressure now waits on a monitor of the session rather
-  # than a wall clock, because a slow consumer is not an end of stream.
-  # See await_drain/1.
 
   # Only used when :readonly_rootfs is enabled: the FIFO and tee directories are
   # emptyDir volumes either way (the init container has to hand the FIFO across),
@@ -437,6 +434,7 @@ defmodule CrowdControl.Backend.Kubernetes do
           config: keyword()
         }
 
+  @impl true
   @doc false
   @spec reattachable?() :: true
   def reattachable?, do: true
@@ -446,6 +444,7 @@ defmodule CrowdControl.Backend.Kubernetes do
   @impl true
   def provision(opts) do
     with :ok <- ensure_kubereq!(),
+         :ok <- FlowControl.validate(opts),
          :ok <- validate_network!(opts),
          :ok <- validate_runtime!(opts),
          {:ok, image} <- fetch_image(opts),
@@ -511,21 +510,39 @@ defmodule CrowdControl.Backend.Kubernetes do
   # service Pods Ready before the sandbox, so the agent's first request finds
   # them.
   #
-  # Any failure deletes everything created so far through `destroy/1`, whose
-  # every DELETE treats 404 as success. With no services the sequence, and its
-  # failure behaviour, is exactly what it was before services existed.
+  # Each step returns its updated ledger even on error. A handle describes the
+  # entire plan, including resources that may already belong to another run.
   defp create_objects(handle, services) do
-    with :ok <- created(handle, create_config_maps(handle, services)),
-         :ok <- created(handle, create_secrets(handle, services)),
-         :ok <- created(handle, ensure_network_policy(handle, services)),
-         :ok <- created(handle, create_service_policies(handle, services)),
-         {:ok, ips} <- created(handle, create_services(handle, services)),
-         :ok <- created(handle, create_service_pods(handle, services, ips)),
-         :ok <- created(handle, await_services(handle, services)),
-         :ok <- confirm_managed_policy(handle) do
-      create_pod(handle, services, ips)
+    state = Acquisition.new(handle.config)
+    separate = Services.separate(services)
+
+    with {:ok, state} <- create_config_maps(state, handle, services),
+         {:ok, state} <- create_secrets(state, handle, services),
+         {:ok, state} <- ensure_network_policy(state, handle, services),
+         {:ok, state} <- create_service_policies(state, handle, services, separate),
+         {:ok, state, ips} <- create_services(state, handle, separate),
+         {:ok, state} <- create_service_pods(state, handle, services, separate, ips),
+         {:ok, state} <- Acquisition.check(state, await_services(handle, separate)),
+         {:ok, state} <- confirm_managed_policy(state, handle),
+         {:ok, state, _pod} <-
+           Acquisition.create(state, :pod, pod_manifest(handle, services, ips)),
+         {:ok, _state} <- Acquisition.check(state, await_sandbox(handle)) do
+      :ok
+    else
+      {:error, reason, state} ->
+        _ = destroy_objects(handle, rollback_objects(handle, state))
+        {:error, reason}
     end
   end
+
+  # The POST may have committed even if the subsequent GET failed. Leaving a
+  # policy for the orphan sweep is safer than exposing a Pod we can't see.
+  defp rollback_objects(handle, %{unconfirmed_pod: pod, owned: owned}) do
+    policy = if pod == handle.pod_name, do: policy_name(pod), else: pod
+    MapSet.delete(owned, {:network_policy, policy})
+  end
+
+  defp rollback_objects(_handle, state), do: state.owned
 
   # When this session's objects stop being in-flight, for `sweep_orphans/1`:
   # its first object is created now, and the sandbox Pod — after which the
@@ -542,55 +559,46 @@ defmodule CrowdControl.Backend.Kubernetes do
   # misjudged the session then deletes its `<pod>-deny-all` — after which the
   # sandbox Pod would start with no policy at all. So it is asked for once
   # more, last thing before the Pod.
-  defp confirm_managed_policy(%__MODULE__{config: config} = handle) do
-    with :deny_all <- config[:network],
-         {:error, reason} <- managed_policy_present(handle) do
-      _ = destroy(handle)
-      {:error, reason}
-    else
-      _ -> :ok
+  defp confirm_managed_policy(state, handle) do
+    case handle.config[:network] do
+      :deny_all -> verify_managed_policy(state, policy_name(handle.pod_name))
+      _ -> {:ok, state}
     end
   end
 
-  defp managed_policy_present(handle) do
-    name = policy_name(handle.pod_name)
+  defp verify_managed_policy(state, name) do
+    case API.get_network_policy(state.config, name) do
+      {:ok, policy} ->
+        if Acquisition.ours?(state, policy), do: {:ok, state}, else: missing_policy(state, name)
 
-    case API.get_network_policy(handle.config, name) do
-      {:ok, _} -> :ok
-      {:error, {:k8s, {:not_found, _}}} -> {:error, {:k8s, {:policy_missing, name}}}
-      {:error, reason} -> {:error, reason}
+      {:error, {:k8s, {:not_found, _}}} ->
+        missing_policy(state, name)
+
+      {:error, reason} ->
+        {:error, reason, state}
     end
   end
 
-  defp created(_handle, :ok), do: :ok
-  defp created(_handle, {:ok, _value} = ok), do: ok
-
-  defp created(handle, {:error, reason}) do
-    if derives_objects?(handle), do: destroy(handle)
-    {:error, reason}
+  # A replacement is neither our boundary nor ours to delete.
+  defp missing_policy(state, name) do
+    owned = MapSet.delete(state.owned, {:network_policy, name})
+    {:error, {:k8s, {:policy_missing, name}}, %{state | owned: owned}}
   end
 
-  defp derives_objects?(handle), do: handle.services != [] or handle.sandbox_ports != []
+  defp create_config_maps(state, handle, services) do
+    files = Enum.filter(services, &(&1.placement in [:pod, :separate] and &1.files != []))
 
-  defp create_config_maps(handle, services) do
-    services
-    |> Enum.filter(&(&1.placement in [:pod, :separate] and &1.files != []))
-    |> each_ok(
-      &API.create_config_map(
-        handle.config,
-        Files.manifest(object_session(handle), &1.name, &1.files)
-      )
-    )
+    Acquisition.create_each(state, :config_map, files, fn service ->
+      Files.manifest(object_session(handle), service.name, service.files)
+    end)
   end
 
-  # A service's env, kept out of every Pod spec: the Pods read it by
-  # `secretKeyRef` (see `Kubernetes.Secrets`).
-  defp create_secrets(handle, services) do
-    services
-    |> Enum.filter(&(&1.placement in [:pod, :separate] and &1.env != %{}))
-    |> each_ok(
-      &API.create_secret(handle.config, Secrets.manifest(object_session(handle), &1.name, &1.env))
-    )
+  defp create_secrets(state, handle, services) do
+    env = Enum.filter(services, &(&1.placement in [:pod, :separate] and &1.env != %{}))
+
+    Acquisition.create_each(state, :secret, env, fn service ->
+      Secrets.manifest(object_session(handle), service.name, service.env)
+    end)
   end
 
   defp object_session(handle) do
@@ -602,21 +610,18 @@ defmodule CrowdControl.Backend.Kubernetes do
     }
   end
 
-  defp create_service_policies(handle, services) do
+  defp create_service_policies(state, handle, services, separate) do
     ctx = service_context(handle)
 
-    services
-    |> Services.separate()
-    |> each_ok(fn service ->
-      manifest = Services.policy_manifest(ctx, service, services, handle.sandbox_ports)
-      API.create_network_policy(handle.config, manifest)
+    Acquisition.create_each(state, :network_policy, separate, fn service ->
+      Services.policy_manifest(ctx, service, services, handle.sandbox_ports)
     end)
   end
 
   # Returns `%{name => ClusterIP}`, the sandbox's own under `"sandbox"`: the
   # one value only the API server can supply, and what every `hostAliases`
   # entry is built from.
-  defp create_services(handle, services) do
+  defp create_services(state, handle, separate) do
     ctx = service_context(handle)
 
     sandbox =
@@ -625,35 +630,33 @@ defmodule CrowdControl.Backend.Kubernetes do
         else: [{"sandbox", Services.sandbox_service_manifest(ctx, handle.sandbox_ports)}]
 
     fronted =
-      for service <- Services.separate(services), service.ports != [] do
+      for service <- separate, service.ports != [] do
         {service.name, Services.service_manifest(ctx, service)}
       end
 
-    Enum.reduce_while(sandbox ++ fronted, {:ok, %{}}, fn {name, manifest}, {:ok, ips} ->
-      with {:ok, created} <- API.create_service(handle.config, manifest),
-           {:ok, ip} <- cluster_ip(created, manifest) do
-        {:cont, {:ok, Map.put(ips, name, ip)}}
-      else
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
+    Enum.reduce_while(sandbox ++ fronted, {:ok, state, %{}}, &create_service/2)
   end
 
-  defp cluster_ip(%{"spec" => %{"clusterIP" => ip}}, _manifest)
-       when is_binary(ip) and ip not in ["", "None"],
-       do: {:ok, ip}
+  defp create_service({name, manifest}, {:ok, state, ips}) do
+    case Acquisition.create(state, :service, manifest) do
+      {:ok, state, %{"spec" => %{"clusterIP" => ip}}}
+      when is_binary(ip) and ip not in ["", "None"] ->
+        {:cont, {:ok, state, Map.put(ips, name, ip)}}
 
-  defp cluster_ip(_created, manifest),
-    do: {:error, {:k8s, {:no_cluster_ip, get_in(manifest, ["metadata", "name"])}}}
+      {:ok, state, _created} ->
+        {:halt, {:error, {:k8s, {:no_cluster_ip, manifest["metadata"]["name"]}}, state}}
 
-  defp create_service_pods(handle, services, ips) do
+      {:error, _, _} = error ->
+        {:halt, error}
+    end
+  end
+
+  defp create_service_pods(state, handle, services, separate, ips) do
     ctx = service_context(handle)
 
-    services
-    |> Services.separate()
-    |> each_ok(fn service ->
+    Acquisition.create_each(state, :pod, separate, fn service ->
       aliases = Services.host_aliases(service, services, ips)
-      API.create_pod(handle.config, Services.pod_manifest(ctx, service, aliases))
+      Services.pod_manifest(ctx, service, aliases)
     end)
   end
 
@@ -664,9 +667,7 @@ defmodule CrowdControl.Backend.Kubernetes do
     timeout = handle.config[:provision_timeout] || @default_provision_timeout
     deadline = System.monotonic_time(:millisecond) + timeout
 
-    services
-    |> Services.separate()
-    |> each_ok(&await_service(handle, &1, deadline))
+    each_ok(services, &await_service(handle, &1, deadline))
   end
 
   # Same shape as `await_running/1`: the watch only reports "settled", and the
@@ -749,22 +750,16 @@ defmodule CrowdControl.Backend.Kubernetes do
     }
   end
 
-  defp create_pod(handle, services, ips) do
-    with {:ok, _pod} <- API.create_pod(handle.config, pod_manifest(handle, services, ips)),
-         :ok <- await_running(handle) do
-      :ok
-    else
-      {:error, reason} ->
-        # Diagnose BEFORE the rollback, because destroy/1 deletes the only thing
-        # that can still be asked. Previously this path produced
-        # `{:k8s, {:pod_not_ready, "CrashLoopBackOff"}}` and nothing else, and by
-        # the time an operator ran `kubectl logs` the Pod was gone.
-        log_provision_failure(handle, reason)
+  # Only diagnose a Pod whose POST succeeded. On conflict, even reading logs
+  # by the planned name would disclose another session's output.
+  defp await_sandbox(handle) do
+    case await_running(handle) do
+      :ok ->
+        :ok
 
-        # Roll back a created-but-not-Running Pod rather than leaking a billed
-        # object, exactly as Docker rolls back a created-but-unstarted container.
-        _ = destroy(handle)
-        {:error, reason}
+      {:error, reason} = error ->
+        log_provision_failure(handle, reason)
+        error
     end
   end
 
@@ -893,7 +888,7 @@ defmodule CrowdControl.Backend.Kubernetes do
 
   @doc false
   # The same, for a session with `:services` (normalized, from
-  # `Services.normalize/2`) and the ClusterIPs `create_services/2` read back.
+  # `Services.normalize/2`) and the ClusterIPs `create_services/3` read back.
   @spec pod_manifest(t(), [CrowdControl.Service.t()], %{String.t() => String.t()}) :: map()
   def pod_manifest(%__MODULE__{} = handle, services, ips) do
     config = handle.config
@@ -1424,6 +1419,9 @@ defmodule CrowdControl.Backend.Kubernetes do
   # --- read / reattach ---
 
   @impl true
+  def reader_acks?, do: true
+
+  @impl true
   def start_reader(handle, session_pid, cursor), do: do_read(handle, session_pid, cursor)
 
   @impl true
@@ -1432,19 +1430,31 @@ defmodule CrowdControl.Backend.Kubernetes do
     # to it; the reader is started separately via start_reader/3. A Pod object
     # that exists but has Succeeded or Failed cannot be exec'd into, so
     # "it resolves" is not the same question as "it is usable".
-    case API.get_pod(handle.config, name) do
-      {:ok, pod} ->
-        case phase(pod) do
-          "Running" -> {:ok, handle}
-          other -> {:error, {:k8s, {:not_running, other}}}
-        end
-
-      {:error, reason} ->
-        {:error, reason}
+    with :ok <- verify_target(handle),
+         {:ok, pod} <- API.get_pod(handle.config, name) do
+      case phase(pod) do
+        "Running" -> {:ok, handle}
+        other -> {:error, {:k8s, {:not_running, other}}}
+      end
     end
   end
 
   def reattach(%__MODULE__{}, _cursor), do: {:error, :not_provisioned}
+
+  # Direct reattach can use the process's default kubeconfig. Do not let a
+  # change of context redirect it to a same-named Pod in another cluster.
+  defp verify_target(handle) do
+    saved = Map.get(handle, :cluster_id)
+
+    if saved &&
+         (saved != cluster_id(handle.config) or handle.namespace != API.namespace(handle.config)) do
+      {:error, {:k8s, :target_mismatch}}
+    else
+      :ok
+    end
+  rescue
+    e -> {:error, {:k8s, API.exception_reason(e)}}
+  end
 
   defp do_read(%__MODULE__{pod_name: name} = handle, session_pid, cursor) when is_binary(name) do
     offset = Map.get(cursor, :byte_offset, 0)
@@ -1471,7 +1481,8 @@ defmodule CrowdControl.Backend.Kubernetes do
           inflight: 0,
           podexec: nil,
           reconnects: 0,
-          max_inflight: handle.config[:max_inflight_bytes] || @default_max_inflight,
+          max_inflight: FlowControl.limit(handle.config),
+          frame_ref: nil,
           poll_ms: handle.config[:pod_poll_ms] || @default_pod_poll_ms,
           # When the current exec channel was opened; see attach_stream/2.
           opened_at: nil,
@@ -1522,11 +1533,16 @@ defmodule CrowdControl.Backend.Kubernetes do
     # also delivers `tail: can't open '/var/log/cc/out.jsonl': No such file or
     # directory`. The bytes still never reach the session's stdout — consume/1
     # keeps them out — they reach the *failure reason*.
+    # close_exec/1 is asynchronous. A last frame can land even after we've
+    # resumed from the tee file; it belongs to the old cursor, not this read.
+    ref = make_ref()
+
     case API.open_exec(state.handle.config, state.handle.pod_name, cmd, self(),
            container: @container,
-           stderr: true
+           stderr: true,
+           frame_ref: ref
          ) do
-      {:ok, podexec} -> {:ok, attach_stream(state, podexec)}
+      {:ok, podexec} -> {:ok, attach_stream(%{state | frame_ref: ref}, podexec)}
       {:error, reason} -> {:error, reason}
     end
   end
@@ -1570,10 +1586,10 @@ defmodule CrowdControl.Backend.Kubernetes do
     end
   end
 
-  defp consume(%{parent: parent, podexec: podexec} = state) do
+  defp consume(%{parent: parent, podexec: podexec, frame_ref: ref} = state) do
     receive do
       {:cc_ack, bytes} ->
-        state |> ack(bytes) |> consume()
+        state |> FlowControl.ack(bytes) |> consume()
 
       # A zero-byte stdout frame would advance nothing but would make "the
       # reader produced output" true before any output exists, so it is dropped.
@@ -1581,31 +1597,35 @@ defmodule CrowdControl.Backend.Kubernetes do
       # v1.35.6+orb1, across stdin true/false and silent and immediate commands
       # — so this clause is cheap insurance rather than a load-bearing filter,
       # and no test should claim to depend on it.
-      {:stdout, ""} ->
+      {^ref, {:stdout, ""}} ->
         consume(state)
 
-      {:stdout, data} ->
-        state |> deliver(data) |> after_deliver()
+      {^ref, {:stdout, data}} ->
+        state = FlowControl.deliver(%{state | reconnects: 0}, data)
+        if FlowControl.full?(state), do: pause(state), else: consume(state)
 
       # stderr and the exec error channel never mix into the session's stdout —
       # that part is the same trade as Docker's `AttachStderr: false`. What
       # changed is that the last line is now *kept*: it is the only thing that
       # explains a failing read, and at :debug it was invisible in exactly the
       # situation where someone is trying to find out why a sandbox went quiet.
-      {:stderr, data} ->
+      {^ref, {:stderr, data}} ->
         state |> remember_stderr(data) |> consume()
 
       # Channel 3, the exec status. Kept apart from stderr because it always
       # arrives last and would otherwise overwrite the line that explains the
       # failure — see explain/2.
-      {:error, data} ->
+      {^ref, {:error, data}} ->
         state |> remember_exec_error(data) |> consume()
 
-      :connected ->
+      {^ref, :connected} ->
         consume(state)
 
-      {:close, code, reason} ->
+      {^ref, {:close, code, reason}} ->
         reconnect_or_eof(%{state | podexec: nil}, {:close, code, reason})
+
+      {old_ref, _frame} when is_reference(old_ref) ->
+        consume(state)
 
       {:EXIT, ^parent, reason} ->
         # The session went away. Dying with it is the other half of the reader
@@ -1642,89 +1662,21 @@ defmodule CrowdControl.Backend.Kubernetes do
   end
 
   defp poll_pod(state) do
-    if alive?(state.handle) do
-      consume(state)
-    else
-      Logger.debug("Kubernetes reader: pod #{state.handle.pod_name} is no longer running")
-      GenServer.cast(state.session, :eof)
+    case liveness(state.handle) do
+      :terminal ->
+        Logger.debug("Kubernetes reader: pod #{state.handle.pod_name} is no longer running")
+        GenServer.cast(state.session, :eof)
+
+      # A failed GET says nothing about the open channel. Leave it alone and
+      # ask again on the next idle poll, without spending a reconnect attempt.
+      status when status in [:running, :unknown] ->
+        consume(state)
     end
   end
 
-  defp after_deliver(state) do
-    if state.inflight >= state.max_inflight, do: pause(state), else: consume(state)
-  end
-
-  defp deliver(state, data) do
-    GenServer.cast(state.session, {:stdout_data, data})
-    size = byte_size(data)
-
-    %{
-      state
-      | # The offset advances only by bytes actually handed to the session, so a
-        # resume never re-reads what was already delivered nor skips anything.
-        offset: state.offset + size,
-        inflight: state.inflight + size,
-        reconnects: 0
-    }
-  end
-
-  defp ack(state, bytes), do: %{state | inflight: max(state.inflight - bytes, 0)}
-
-  # Over the watermark: drop the exec channel and wait for the session to catch
-  # up. Frames still in flight from the closing channel are discarded, not
-  # delivered -- `offset` did not advance for them, so the resume re-reads them.
   defp pause(state) do
     _ = API.close_exec(state.podexec)
-    await_drain(%{state | podexec: nil})
-  end
-
-  # Waiting on the session, not on a wall clock.
-  #
-  # The old `after @drain_timeout -> cast(:eof)` was a silent truncation of a
-  # healthy session: at that moment the Pod is Running, the CLI is running, the
-  # tee file is still growing, and nothing is reading it — yet the session was
-  # told the stream had *ended*. A consumer that stalled for 61 seconds (a
-  # blocked LiveView, a long GC pause, a slow downstream) lost the remainder of
-  # its output and had no way to know.
-  #
-  # A monitor is the honest signal: EOF when the session is actually gone, and
-  # wait as long as it takes while it is alive. `pause/1` already closed the exec
-  # channel, so waiting here costs one idle process and no cluster resources —
-  # the Pod's own lifetime is bounded by the session's, not by this.
-  defp await_drain(%{parent: parent} = state) do
-    ref = Process.monitor(state.session)
-
-    try do
-      drain_loop(state, parent, ref)
-    after
-      Process.demonitor(ref, [:flush])
-    end
-  end
-
-  defp drain_loop(state, parent, ref) do
-    receive do
-      {:cc_ack, bytes} ->
-        state = ack(state, bytes)
-
-        # Resume at half the watermark rather than at zero, so a busy session
-        # does not thrash between close and re-open on every chunk.
-        if state.inflight <= div(state.max_inflight, 2) do
-          reader_loop(state)
-        else
-          drain_loop(state, parent, ref)
-        end
-
-      {:DOWN, ^ref, :process, _pid, _reason} ->
-        # Nobody left to deliver to. No :eof either — there is no session to
-        # receive it.
-        :ok
-
-      {:EXIT, ^parent, reason} ->
-        exit(reason)
-
-      _other ->
-        drain_loop(state, parent, ref)
-    end
+    %{state | podexec: nil} |> FlowControl.await_drain() |> reader_loop()
   end
 
   # `tail -f` never ends while the Pod lives, so a close frame or a transport
@@ -1883,13 +1835,22 @@ defmodule CrowdControl.Backend.Kubernetes do
       state
     else
       receive do
-        {:EXIT, ^parent, reason} -> exit(reason)
-        {:cc_ack, bytes} -> wait_until(ack(state, bytes), deadline)
-        {:stderr, data} -> wait_until(remember_stderr(state, data), deadline)
-        {:error, data} -> wait_until(remember_exec_error(state, data), deadline)
+        {:EXIT, ^parent, reason} ->
+          exit(reason)
+
+        {:cc_ack, bytes} ->
+          wait_until(FlowControl.ack(state, bytes), deadline)
+
+        {ref, {:stderr, data}} when ref == state.frame_ref ->
+          wait_until(remember_stderr(state, data), deadline)
+
+        {ref, {:error, data}} when ref == state.frame_ref ->
+          wait_until(remember_exec_error(state, data), deadline)
+
         # Frames from the channel that just died, and its EXIT. Nothing to do
         # with them: `offset` never advanced, so the resume re-reads those bytes.
-        _other -> wait_until(state, deadline)
+        _other ->
+          wait_until(state, deadline)
       after
         remaining -> state
       end
@@ -1958,7 +1919,8 @@ defmodule CrowdControl.Backend.Kubernetes do
           # Running, and reconnecting into it just races the deletion.
           get_in(pod, ["metadata", "deletionTimestamp"]) -> :terminal
           phase(pod) == "Running" -> :running
-          true -> :terminal
+          phase(pod) in ["Failed", "Succeeded"] -> :terminal
+          true -> :unknown
         end
 
       # 404 is the one error that genuinely means gone.
@@ -1978,9 +1940,8 @@ defmodule CrowdControl.Backend.Kubernetes do
   # Map.get rather than the struct fields: a handle persisted before services
   # existed comes back from the Store without the keys.
   #
-  # Always `:ok`: the behaviour requires destroy/1 to be idempotent, Session
-  # calls it from several teardown paths, and whatever is left behind — logged
-  # here — the reaper's next pass retries.
+  # Any retained Pod or failed object delete keeps the cleanup record for
+  # retry. Continue with the other independent deletes before returning.
   #
   # Every name the session's services derived is deleted unconditionally,
   # each 404 being success — the same reasoning as `delete_managed_policy/1`
@@ -2012,11 +1973,14 @@ defmodule CrowdControl.Backend.Kubernetes do
   # waits overlap: each runs against its own deadline from its own DELETE. A
   # NetworkPolicy goes only once its own Pod is gone, and the derived
   # Services, ConfigMaps and Secrets after every wait.
-  def destroy(%__MODULE__{pod_name: name} = handle) do
+  def destroy(%__MODULE__{} = handle), do: destroy_objects(handle, :all)
+
+  defp destroy_objects(%__MODULE__{pod_name: name} = handle, owned) do
     config = handle.config
     refs = Map.get(handle, :services) || []
     sandbox_service? = (Map.get(handle, :sandbox_ports) || []) != []
     objects = Services.derived_objects(handle.session_key, refs, sandbox_service?)
+    objects = rollback_targets(objects, owned)
     {pods, others} = Enum.split_with(objects, &match?({:pod, _name, _grace, _reach}, &1))
     {reached, unreached} = Enum.split_with(pods, &match?({:pod, _name, _grace, :sbx}, &1))
 
@@ -2024,7 +1988,12 @@ defmodule CrowdControl.Backend.Kubernetes do
     # mid-flush loses the transcript's tail. See `Kubernetes.Drain`.
     grace = Services.sandbox_grace(refs)
     started = System.monotonic_time(:millisecond)
-    state = start_pod_delete(config, name, grace)
+
+    state =
+      if target?(owned, {:pod, name}),
+        do: start_pod_delete(config, name, grace),
+        else: :gone
+
     unreached = start_pod_deletes(config, unreached)
     running? = still_running?(config, name, state, gone_deadline(config, started, grace))
 
@@ -2036,14 +2005,47 @@ defmodule CrowdControl.Backend.Kubernetes do
           into: MapSet.new(),
           do: pod
 
-    for object <- others,
-        not kept?(object, kept),
-        do: delete_unless_running(config, object, running)
+    objects_deleted? = delete_derived_objects(config, others, kept, running)
 
     # The Pod's only NetworkPolicy. Without it a Pod is non-isolated, i.e.
     # allow-all, so it goes only once the Pod has.
-    _ = if running?, do: keep_policy(name), else: delete_managed_policy(handle)
-    :ok
+    policy = finish_policy(handle, owned, running?)
+    cleanup_result(objects_deleted?, policy, running?, running)
+  end
+
+  defp finish_policy(%{pod_name: name} = handle, owned, running?) do
+    cond do
+      not target?(owned, {:network_policy, policy_name(name)}) -> :ok
+      running? -> keep_policy(name)
+      true -> delete_managed_policy(handle)
+    end
+  end
+
+  defp cleanup_result(true, :ok, false, running) do
+    if MapSet.size(running) == 0, do: :ok, else: {:error, {:k8s, :cleanup_incomplete}}
+  end
+
+  defp cleanup_result(_, _, _, _) do
+    {:error, {:k8s, :cleanup_incomplete}}
+  end
+
+  # Don't short-circuit: finish every independent delete, even after a failure.
+  defp delete_derived_objects(config, objects, kept, running) do
+    for object <- objects, not kept?(object, kept), reduce: true do
+      deleted? -> delete_unless_running(config, object, running) == :ok and deleted?
+    end
+  end
+
+  defp target?(:all, _object), do: true
+  defp target?(owned, object), do: object in owned
+
+  defp rollback_targets(objects, :all), do: objects
+
+  defp rollback_targets(objects, owned) do
+    Enum.filter(objects, fn
+      {:pod, name, _, _} -> {:pod, name} in owned
+      object -> object in owned
+    end)
   end
 
   # A drained `:separate` Pod is held to the sandbox's rule: its own
@@ -2184,9 +2186,11 @@ defmodule CrowdControl.Backend.Kubernetes do
 
       {:error, reason} ->
         Logger.warning(
-          "Kubernetes destroy: #{inspect(object)} not deleted: #{inspect(reason)}; " <>
+          "Kubernetes destroy: #{inspect(object)} not deleted; " <>
             "the reaper's orphan sweep will retry it"
         )
+
+        {:error, reason}
     end
   end
 
@@ -2198,15 +2202,24 @@ defmodule CrowdControl.Backend.Kubernetes do
 
   @impl true
   def scrub(%__MODULE__{} = handle) do
-    # The handle carries the config it was provisioned from, which may include
-    # :api_key and :session_token. Store records can be written to disk and
-    # outlive the VM, and reattaching needs none of this -- the Pod already
-    # holds whatever environment it was started with.
-    #
-    # `Store.scrub_opts/1` also strips `:env` and `:files` from the `:services`
-    # specs, as under `Provider.Compose.scrub/1`: a service's `:env` is where a
-    # credential would live. Teardown needs neither: it works from the refs.
-    %{handle | config: Store.scrub_opts(handle.config)}
+    # A loaded kubeconfig is evidence of the original cluster, but also
+    # carries client keys. Fingerprint it before dropping it on migration.
+    id = Map.get(handle, :cluster_id) || legacy_cluster_id(handle.config)
+
+    config =
+      Keyword.take(handle.config, [
+        :namespace,
+        :timeout,
+        :exec_timeout,
+        :pod_poll_ms,
+        :max_inflight_bytes,
+        :destroy_margin_ms
+      ])
+
+    config =
+      if handle.namespace, do: Keyword.put(config, :namespace, handle.namespace), else: config
+
+    Map.put(%{handle | config: config}, :cluster_id, id)
   end
 
   @impl true
@@ -2323,6 +2336,7 @@ defmodule CrowdControl.Backend.Kubernetes do
 
   # --- orphan sweep ---
 
+  @impl true
   @doc """
   Delete the session objects a crash left behind, for `CrowdControl.Reaper`.
 
@@ -2523,6 +2537,7 @@ defmodule CrowdControl.Backend.Kubernetes do
     end
   end
 
+  @impl true
   @doc """
   Milliseconds since the Pod was created, from its label.
 
@@ -2621,21 +2636,19 @@ defmodule CrowdControl.Backend.Kubernetes do
 
   defp validate_tolerations(other), do: {:error, {:k8s, {:invalid_tolerations, other}}}
 
-  defp ensure_network_policy(%__MODULE__{config: config} = handle, services) do
-    case config[:network] do
-      :deny_all -> create_managed_policy(handle, services)
-      {:policy, name} -> assert_policy_exists(config, name)
-      _ -> :ok
-    end
-  end
+  defp ensure_network_policy(state, handle, services) do
+    case handle.config[:network] do
+      :deny_all ->
+        case Acquisition.create(state, :network_policy, network_policy_manifest(handle, services)) do
+          {:ok, state, _policy} -> {:ok, state}
+          {:error, _, _} = error -> error
+        end
 
-  defp create_managed_policy(%__MODULE__{config: config} = handle, services) do
-    case API.create_network_policy(config, network_policy_manifest(handle, services)) do
-      {:ok, _} -> :ok
-      # 409 means a previous provision of this exact Pod name already made it,
-      # which is the desired end state.
-      {:error, {:k8s, {:http_status, 409, _}}} -> :ok
-      {:error, reason} -> {:error, reason}
+      {:policy, name} ->
+        Acquisition.check(state, assert_policy_exists(handle.config, name))
+
+      _ ->
+        {:ok, state}
     end
   end
 
@@ -2897,18 +2910,23 @@ defmodule CrowdControl.Backend.Kubernetes do
     namespace = API.namespace(config)
     pod = probe_manifest(name, namespace, config)
 
-    try do
-      # The probe's PID 1 *is* the egress attempt, so its exit status is the
-      # answer: Succeeded means the fetch went through, Failed means it did not.
-      with :ok <- maybe_create_probe_policy(config, name, namespace, opts[:policy?]),
-           {:ok, _} <- API.create_pod(config, pod),
-           {:ok, phase} <- await_probe_phase(config, name) do
-        {:ok, %{phase: phase, ran?: probe_ran?(config, name)}}
+    with :ok <- maybe_create_probe_policy(config, name, namespace, opts[:policy?]) do
+      try do
+        with {:ok, _} <- API.create_pod(config, pod) do
+          run_probe_pod(config, name)
+        end
+      after
+        if opts[:policy?], do: API.delete_network_policy(config, name)
       end
-    after
-      _ = API.delete_pod(config, name)
-      if opts[:policy?], do: API.delete_network_policy(config, name)
     end
+  end
+
+  defp run_probe_pod(config, name) do
+    with {:ok, phase} <- await_probe_phase(config, name) do
+      {:ok, %{phase: phase, ran?: probe_ran?(config, name)}}
+    end
+  after
+    _ = API.delete_pod(config, name)
   end
 
   # Did the container get far enough to exit on its own? A `terminated` state

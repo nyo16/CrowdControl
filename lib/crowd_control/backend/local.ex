@@ -2,6 +2,10 @@ defmodule CrowdControl.Backend.Local do
   @moduledoc """
   Runs the CLI as a local subprocess via `NetRunner`.
 
+  The reader stops pulling from stdout at `:max_inflight_bytes` (default
+  4 MiB) until the session has processed at least half the outstanding
+  output. The pipe then applies backpressure to the CLI itself.
+
   ## Local credential handoff
 
   When environment overrides are needed, a noninteractive shell reads a
@@ -35,6 +39,7 @@ defmodule CrowdControl.Backend.Local do
   @behaviour CrowdControl.Backend
 
   alias CrowdControl.Backend
+  alias CrowdControl.Backend.FlowControl
   alias CrowdControl.Backend.Shell
 
   # Short, non-destructive probe used to reap a subprocess that has already
@@ -43,22 +48,29 @@ defmodule CrowdControl.Backend.Local do
   @reap_probe_timeout 50
   @kill_wait_timeout 1_000
 
-  defstruct [:proc, release_env: :scrub]
+  defstruct [:proc, release_env: :scrub, max_inflight_bytes: FlowControl.limit([])]
 
   @type t :: %__MODULE__{
           proc: pid() | nil,
-          release_env: :scrub | :inherit
+          release_env: :scrub | :inherit,
+          max_inflight_bytes: pos_integer()
         }
 
+  @impl true
   @doc false
   @spec reattachable?() :: false
   def reattachable?, do: false
 
   @impl true
   def provision(opts) do
-    case Keyword.get(opts, :release_env, :scrub) do
-      mode when mode in [:scrub, :inherit] -> {:ok, %__MODULE__{release_env: mode}}
-      other -> {:error, {:invalid_option, {:release_env, other}}}
+    with :ok <- FlowControl.validate(opts) do
+      case Keyword.get(opts, :release_env, :scrub) do
+        mode when mode in [:scrub, :inherit] ->
+          {:ok, %__MODULE__{release_env: mode, max_inflight_bytes: FlowControl.limit(opts)}}
+
+        other ->
+          {:error, {:invalid_option, {:release_env, other}}}
+      end
     end
   end
 
@@ -84,16 +96,27 @@ defmodule CrowdControl.Backend.Local do
   end
 
   @impl true
-  def start_reader(%__MODULE__{proc: proc}, session_pid, _cursor) when is_pid(proc) do
-    {:ok, spawn_link(fn -> reader_loop(proc, session_pid) end)}
+  def reader_acks?, do: true
+
+  @impl true
+  def start_reader(%__MODULE__{proc: proc} = handle, session_pid, _cursor) when is_pid(proc) do
+    state = %{
+      proc: proc,
+      session: session_pid,
+      parent: self(),
+      max_inflight: handle.max_inflight_bytes,
+      inflight: 0
+    }
+
+    {:ok, spawn_link(fn -> reader_loop(state) end)}
   end
 
   def start_reader(%__MODULE__{}, _session_pid, _cursor), do: {:error, :not_started}
 
   @impl true
   def write(%__MODULE__{proc: proc}, data) when is_pid(proc) do
-    NetRunner.Process.write(proc, data)
-    :ok
+    bytes = IO.iodata_to_binary(data)
+    Backend.safe(fn -> NetRunner.Process.write(proc, bytes) end, {:error, :process_exited})
   end
 
   def write(%__MODULE__{}, _data), do: {:error, :not_started}
@@ -116,16 +139,30 @@ defmodule CrowdControl.Backend.Local do
 
   # --- Private ---
 
-  defp reader_loop(proc, session_pid) do
-    case Backend.safe(fn -> NetRunner.Process.read(proc) end, :eof) do
+  # A blocking pipe read only slows the producer when we stop issuing reads.
+  # Consume queued acks between calls too, not only at the high watermark.
+  defp reader_loop(state) do
+    receive do
+      {:cc_ack, bytes} -> reader_loop(FlowControl.ack(state, bytes))
+    after
+      0 -> read_stdout(state)
+    end
+  end
+
+  defp read_stdout(%{proc: proc, session: session_pid} = state) do
+    size = min(65_535, state.max_inflight - state.inflight)
+
+    case Backend.safe(fn -> NetRunner.Process.read(proc, size) end, :eof) do
       {:ok, data} ->
         GenServer.cast(session_pid, {:stdout_data, data})
-        reader_loop(proc, session_pid)
+        state = %{state | inflight: state.inflight + byte_size(data)}
+        state = if FlowControl.full?(state), do: FlowControl.await_drain(state), else: state
+        reader_loop(state)
 
       # NetRunner wakes a parked read with :process_exited if the shepherd's
       # exit arrives before pipe readiness. The pipe can still hold the result.
       {:error, :process_exited} ->
-        reader_loop(proc, session_pid)
+        reader_loop(state)
 
       :eof ->
         GenServer.cast(session_pid, :eof)

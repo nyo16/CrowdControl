@@ -35,6 +35,30 @@ defmodule CrowdControl.BackendTest do
     end
   end
 
+  describe "reader flow control" do
+    test "a backend that does not consume acknowledgements receives none" do
+      ctl = start_supervised!({Backend.Mock, []})
+      {:ok, session} = CrowdControl.Session.start_link(backend: {Backend.Mock, mock: ctl})
+
+      try do
+        for _ <- 1..50, do: GenServer.cast(session, {:stdout_data, "x"})
+        %{reader: reader, byte_offset: 50} = :sys.get_state(session)
+        {:messages, pending} = Process.info(reader, :messages)
+        refute Enum.any?(pending, &match?({:cc_ack, _}, &1))
+      after
+        CrowdControl.TestHelpers.stop_session(session)
+      end
+    end
+
+    test "rejects invalid watermarks before starting the sandbox" do
+      for backend <- [Local, Backend.Docker, Backend.Kubernetes],
+          limit <- [0, -1, false, :unlimited] do
+        assert {:error, {:invalid_option, {:max_inflight_bytes, ^limit}}} =
+                 backend.provision(max_inflight_bytes: limit)
+      end
+    end
+  end
+
   describe "safe/2" do
     test "returns the value when the function does not exit" do
       assert Backend.safe(fn -> {:ok, 1} end, :fallback) == {:ok, 1}

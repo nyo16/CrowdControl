@@ -940,21 +940,166 @@ defmodule CrowdControl.Backend.KubernetesServicesUnitTest do
                Kubernetes.provision(provision_opts(config, @stack))
 
       requests = log.()
-      created = for %{method: :post, body: body} <- requests, do: body["metadata"]["name"]
-      deleted = for %{method: :delete, path: path} <- requests, do: Path.basename(path)
+      refute {:pods, "cc-#{@key}"} in creates(requests)
+      assert List.last(creates(requests)) == {:pods, "cc-#{@key}-proxy"}
+      assert deletes(requests) == Enum.sort(Enum.drop(creates(requests), -1))
+    end
 
-      refute "cc-#{@key}" in created, "the sandbox Pod must not be created after a failure"
-      assert "cc-#{@key}-browser-env" in created
+    test "a 409 at any stage deletes only earlier successes, matching both kind and name" do
+      for conflict <- [
+            {:configmaps, "cc-#{@key}-vector-files"},
+            {:configmaps, "cc-#{@key}-proxy-files"},
+            {:secrets, "cc-#{@key}-browser-env"},
+            {:networkpolicies, "cc-#{@key}-deny-all"},
+            {:networkpolicies, "cc-#{@key}-proxy"},
+            {:services, "cc-#{@key}-proxy"},
+            {:pods, "cc-#{@key}-proxy"},
+            {:pods, "cc-#{@key}"}
+          ] do
+        {config, log} =
+          recorder(fn
+            %{method: :post, path: path, body: body} = req ->
+              if {kind(path), body["metadata"]["name"]} == conflict,
+                do: {409, %{"message" => "already exists"}},
+                else: cluster(req)
 
-      for name <- created, name != "cc-#{@key}-proxy" do
-        assert name in deleted, "#{name} was created and never deleted"
+            req ->
+              cluster(req)
+          end)
+
+        assert {:error, {:k8s, {:http_status, 409, _}}} =
+                 Kubernetes.provision(provision_opts(config, @stack))
+
+        requests = log.()
+        assert List.last(creates(requests)) == conflict
+        assert deletes(requests) == Enum.sort(Enum.drop(creates(requests), -1))
+        refute Enum.any?(requests, &(&1.path =~ "/log" or &1.path =~ "/events"))
       end
+    end
 
-      # The drained sidecar's grace applies to the sandbox Pod even on rollback.
-      sandbox_delete =
-        Enum.find(requests, &(&1.method == :delete and &1.path =~ ~r"/pods/cc-#{@key}$"))
+    test "a 409 on a bare sandbox does not read or delete another session's Pod" do
+      {config, log} =
+        recorder(fn
+          %{method: :post} -> {409, %{"message" => "already exists"}}
+          req -> cluster(req)
+        end)
 
-      assert sandbox_delete.query["gracePeriodSeconds"] == "28"
+      opts = Keyword.delete(provision_opts(config, []), :network)
+      assert {:error, {:k8s, {:http_status, 409, _}}} = Kubernetes.provision(opts)
+      assert creates(log.()) == [{:pods, "cc-#{@key}"}]
+      assert List.last(log.()).method == :post
+    end
+
+    test "a created Service without a ClusterIP still belongs to rollback" do
+      {config, log} =
+        recorder(fn
+          %{method: :post, path: "/api/v1/namespaces/ns1/services", body: body} -> {201, body}
+          req -> cluster(req)
+        end)
+
+      assert {:error, {:k8s, {:no_cluster_ip, _}}} =
+               Kubernetes.provision(provision_opts(config, @stack))
+
+      assert {:services, "cc-#{@key}-browser"} in deletes(log.())
+      assert_rolled_back(log.())
+    end
+
+    test "a lost response can be rolled back only with the current attempt's annotation" do
+      for ours? <- [true, false] do
+        {:ok, recorded} = Agent.start_link(fn -> nil end)
+
+        {config, log} =
+          recorder(fn
+            %{method: :post, body: body} ->
+              Agent.update(recorded, fn _ -> body end)
+              {500, %{"message" => "response lost"}}
+
+            %{method: :get, path: "/api/v1/namespaces/ns1/configmaps/" <> _} ->
+              object = Agent.get(recorded, & &1)
+
+              if ours?,
+                do: {200, object},
+                else:
+                  {200,
+                   put_in(
+                     object,
+                     ["metadata", "annotations", "crowd_control.acquire_id"],
+                     "previous"
+                   )}
+
+            req ->
+              cluster(req)
+          end)
+
+        assert {:error, {:k8s, {:http_status, 500, _}}} =
+                 Kubernetes.provision(provision_opts(config, @stack))
+
+        expected = if ours?, do: [{:configmaps, "cc-#{@key}-vector-files"}], else: []
+        assert deletes(log.()) == expected
+      end
+    end
+
+    test "an ambiguous sandbox create with an unreadable Pod keeps its deny-all" do
+      {config, log} =
+        recorder(fn
+          %{method: :post, path: "/api/v1/namespaces/ns1/pods"} ->
+            {500, %{"message" => "lost response"}}
+
+          %{method: :get, path: "/api/v1/namespaces/ns1/pods/" <> _} ->
+            {503, %{"message" => "cannot verify"}}
+
+          req ->
+            cluster(req)
+        end)
+
+      assert {:error, {:k8s, {:http_status, 500, _}}} =
+               Kubernetes.provision(provision_opts(config, []))
+
+      assert creates(log.()) == [{:networkpolicies, "cc-#{@key}-deny-all"}, {:pods, "cc-#{@key}"}]
+      assert deletes(log.()) == []
+    end
+
+    test "an existing replacement for the deny-all is neither used nor deleted" do
+      {config, log} =
+        recorder(fn
+          %{
+            method: :get,
+            path: "/apis/networking.k8s.io/v1/namespaces/ns1/networkpolicies/" <> name
+          } ->
+            {200, %{"metadata" => %{"name" => name}}}
+
+          req ->
+            cluster(req)
+        end)
+
+      assert {:error, {:k8s, {:policy_missing, _}}} =
+               Kubernetes.provision(provision_opts(config, []))
+
+      assert creates(log.()) == [{:networkpolicies, "cc-#{@key}-deny-all"}]
+      assert deletes(log.()) == []
+    end
+
+    test "a probe conflict cannot delete the conflicting Pod or policy" do
+      for conflict <- [:networkpolicies, :pods] do
+        {config, log} =
+          recorder(fn
+            %{method: :get, path: "/api/v1/namespaces/ns1/pods"} ->
+              {200, %{"items" => []}}
+
+            %{method: :post, path: path} = req ->
+              if kind(path) == conflict,
+                do: {409, %{"message" => "already exists"}},
+                else: cluster(req)
+
+            req ->
+              cluster(req)
+          end)
+
+        opts = Keyword.put(provision_opts(config, []), :network_probe, true)
+        assert {:error, {:k8s, {:http_status, 409, _}}} = Kubernetes.provision(opts)
+        assert {^conflict, _} = List.last(creates(log.()))
+        assert deletes(log.()) == Enum.drop(creates(log.()), -1)
+      end
     end
 
     test "destroy/1 of a rebuilt handle deletes every derived name, 404 being success" do
@@ -1415,7 +1560,9 @@ defmodule CrowdControl.Backend.KubernetesServicesUnitTest do
       ]
 
       before = System.monotonic_time(:millisecond)
-      assert Kubernetes.destroy(handle(config, services: refs)) == :ok
+
+      assert {:error, {:k8s, :cleanup_incomplete}} =
+               Kubernetes.destroy(handle(config, services: refs))
 
       elapsed = System.monotonic_time(:millisecond) - before
       assert elapsed >= 1_000, "the sandbox's deadline was not waited out"
@@ -1443,6 +1590,22 @@ defmodule CrowdControl.Backend.KubernetesServicesUnitTest do
         assert [_terminating, gone] = at.({:get, :pods, "#{sandbox}-#{name}"})
         assert [policy_delete] = at.({:delete, :networkpolicies, "#{sandbox}-#{name}"})
         assert gone < policy_delete, "#{name}'s policy was deleted before its Pod was gone"
+      end
+    end
+
+    test "a failed derived object or final policy delete keeps cleanup retryable" do
+      for failed_kind <- [:secrets, :networkpolicies] do
+        {config, log} =
+          recorder(fn %{method: :delete, path: path} ->
+            if kind(path) == failed_kind, do: {403, %{"message" => "denied"}}, else: {404, %{}}
+          end)
+
+        refs = [%{name: "vector", placement: :pod, grace: 0}]
+
+        assert {:error, {:k8s, :cleanup_incomplete}} =
+                 Kubernetes.destroy(handle(config, services: refs))
+
+        assert List.last(log.()).path =~ ~r"/networkpolicies/cc-#{@key}-deny-all$"
       end
     end
 
@@ -1564,7 +1727,9 @@ defmodule CrowdControl.Backend.KubernetesServicesUnitTest do
         %{name: "browser", placement: :separate, grace: 0, sbx: true}
       ]
 
-      assert Kubernetes.destroy(handle(config, services: refs)) == :ok
+      assert {:error, {:k8s, :cleanup_incomplete}} =
+               Kubernetes.destroy(handle(config, services: refs))
+
       at = indexes(log.())
 
       assert at.({:get, :pods, proxy}) == [], "a failed DELETE has nothing to wait for"
@@ -1747,7 +1912,7 @@ defmodule CrowdControl.Backend.KubernetesServicesUnitTest do
       assert Kubernetes.provision(provision_opts(config, @stack)) ==
                {:error, {:k8s, {:policy_missing, "cc-#{@key}-deny-all"}}}
 
-      assert_rolled_back(log.())
+      assert_rolled_back(log.(), [{:networkpolicies, "cc-#{@key}-deny-all"}])
     end
   end
 
@@ -1877,16 +2042,22 @@ defmodule CrowdControl.Backend.KubernetesServicesUnitTest do
   end
 
   # Nothing the sandbox needs was POSTed, and everything that was is DELETEd.
-  defp assert_rolled_back(requests) do
-    created = for %{method: :post, body: body} <- requests, do: body["metadata"]["name"]
-    deleted = for %{method: :delete, path: path} <- requests, do: Path.basename(path)
+  defp creates(requests) do
+    for %{method: :post, path: path, body: body} <- requests,
+        do: {kind(path), body["metadata"]["name"]}
+  end
 
-    refute "cc-#{@key}" in created, "the sandbox Pod must not be created after a failure"
+  defp deletes(requests) do
+    Enum.sort(
+      for %{method: :delete, path: path} <- requests, do: {kind(path), Path.basename(path)}
+    )
+  end
+
+  defp assert_rolled_back(requests, gone \\ []) do
+    created = creates(requests)
+    refute {:pods, "cc-#{@key}"} in created
     assert created != []
-
-    for name <- created do
-      assert name in deleted, "#{name} was created and never deleted"
-    end
+    assert deletes(requests) == Enum.sort(created -- gone)
   end
 
   defp normalize(specs) do
@@ -1941,7 +2112,7 @@ defmodule CrowdControl.Backend.KubernetesServicesUnitTest do
          method: :get,
          path: "/apis/networking.k8s.io/v1/namespaces/ns1/networkpolicies/" <> name
        }),
-       do: {200, %{"metadata" => %{"name" => name}}}
+       do: {200, {:created_policy, String.trim_trailing(name, "/")}}
 
   defp cluster(%{method: :post, path: "/api/v1/namespaces/ns1/services", body: body}) do
     ip = if body["metadata"]["name"] =~ "browser", do: "10.96.1.1", else: "10.96.1.2"
@@ -2029,7 +2200,12 @@ defmodule CrowdControl.Backend.KubernetesServicesUnitTest do
     ]
 
     handle = handle(config, Keyword.put_new(extra, :services, refs))
-    output = capture_log(fn -> assert Kubernetes.destroy(handle) == :ok end)
+
+    output =
+      capture_log(fn ->
+        assert {:error, {:k8s, :cleanup_incomplete}} = Kubernetes.destroy(handle)
+      end)
+
     {indexes(log.()), output}
   end
 
@@ -2169,12 +2345,24 @@ defmodule CrowdControl.Backend.KubernetesServicesUnitTest do
 
       Agent.update(agent, &[entry | &1])
       {status, body} = respond.(entry)
-      {req, Req.Response.new(status: status, body: body)}
+
+      {req, Req.Response.new(status: status, body: response_body(agent, body))}
     end
 
     config = [kubeconfig: kubeconfig(unique_server()), req_adapter: adapter]
     {config, fn -> Agent.get(agent, &Enum.reverse/1) end}
   end
+
+  defp response_body(agent, {:created_policy, name}) do
+    Agent.get(agent, fn requests ->
+      Enum.find_value(requests, fn r ->
+        r.method == :post and kind(r.path) == :networkpolicies and
+          r.body["metadata"]["name"] == name and r.body
+      end)
+    end)
+  end
+
+  defp response_body(_agent, body), do: body
 
   defp decode(body) when is_binary(body) and body != "", do: JSON.decode!(body)
   defp decode(body) when is_list(body), do: body |> IO.iodata_to_binary() |> decode()

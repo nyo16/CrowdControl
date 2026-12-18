@@ -307,6 +307,7 @@ defmodule CrowdControl.Provider.Compose do
   alias CrowdControl.Backend.Sandboxd.API, as: AgentAPI
   alias CrowdControl.Provider
   alias CrowdControl.Provider.Docker
+  alias CrowdControl.Provider.Docker.Resources
   alias CrowdControl.Provider.Endpoint
   alias CrowdControl.ReqAdapter
   alias CrowdControl.Service
@@ -369,6 +370,7 @@ defmodule CrowdControl.Provider.Compose do
     :sandbox_network,
     :publish_network,
     :egress_network,
+    :network_ids,
     :sandbox_service,
     :forwarder_service,
     agent_port: @default_agent_port,
@@ -392,6 +394,7 @@ defmodule CrowdControl.Provider.Compose do
           sandbox_network: String.t() | nil,
           publish_network: String.t() | nil,
           egress_network: String.t() | nil,
+          network_ids: %{String.t() => String.t()} | nil,
           sandbox_service: String.t() | nil,
           forwarder_service: String.t() | nil,
           agent_port: pos_integer(),
@@ -430,6 +433,7 @@ defmodule CrowdControl.Provider.Compose do
          :ok <- validate_ready(opts, services),
          :ok <- validate_proxy(opts, services),
          {:ok, ordered} <- order_services(services),
+         token = Provider.token(session_key),
          {:ok, image_ids} <- validate_images(opts, services),
          :ok <- ensure_versions(opts, services, networks) do
       warn_placement(services)
@@ -447,7 +451,7 @@ defmodule CrowdControl.Provider.Compose do
         forwarder_service: forwarder_name(opts),
         agent_port: opts[:agent_port] || @default_agent_port,
         capture_path: opts[:capture_path] || @default_capture,
-        volumes: Enum.map(volumes, & &1.full_name),
+        network_ids: %{},
         networks: Enum.map(networks, & &1.full_name),
         drained: drained_specs(services),
         config: opts
@@ -459,33 +463,47 @@ defmodule CrowdControl.Provider.Compose do
         network,
         volumes,
         networks,
-        credentials(opts, services),
+        [{:agent_token, token} | credentials(opts, services)],
         image_ids
       )
     end
   end
 
-  # Every resource name is derived from the project *before* any HTTP happens,
-  # so `handle` is already complete when the first call is made and rollback can
-  # never be looking at a half-populated struct. Only container ids accumulate,
-  # and `launch/4` is shaped around that.
+  # Names are a plan, not proof of ownership. Only add actual create results
+  # to the rollback targets, never the entire project or session inventory.
   defp start_stack(handle, services, network, volumes, networks, creds, image_ids) do
-    with {:ok, _} <- create_sandbox_network(handle, network),
-         {:ok, _} <- create_publish_network(handle),
-         :ok <- create_egress_network(handle, services),
-         :ok <- create_service_networks(handle, networks),
-         :ok <- create_volumes(handle, volumes) do
-      launch(handle, services, creds, image_ids)
-    else
-      # An `else` is safe here only because nothing above it rebinds `handle` —
-      # see the comment on `bring_up/3`.
-      {:error, reason} -> rollback(handle, reason)
+    resources =
+      [sandbox_network(handle, network), publish_network(handle)] ++
+        egress_network(handle, services) ++
+        Enum.map(networks, &service_network(handle, &1)) ++
+        Enum.map(volumes, &volume(handle, &1))
+
+    case Enum.reduce_while(resources, {:ok, handle}, &acquire_resource/2) do
+      {:ok, handle} ->
+        launch(%{handle | volumes: Enum.reverse(handle.volumes)}, services, creds, image_ids)
+
+      {:error, handle, reason} ->
+        rollback(handle, reason)
     end
   end
 
+  defp acquire_resource({kind, %{"Name" => name} = body}, {:ok, handle}) do
+    case Resources.create(handle.config, kind, name, body) do
+      {:ok, id} -> {:cont, {:ok, acquired(handle, kind, name, id)}}
+      {:error, reason, id} -> {:halt, {:error, acquired(handle, kind, name, id), reason}}
+    end
+  end
+
+  defp acquired(handle, _kind, _name, nil), do: handle
+
+  defp acquired(handle, :network, name, id),
+    do: %{handle | network_ids: Map.put(handle.network_ids, name, id)}
+
+  defp acquired(handle, :volume, name, _id), do: %{handle | volumes: [name | handle.volumes]}
+
   defp launch(handle, services, creds, image_ids) do
     case Enum.reduce_while(services, {:ok, handle}, &launch_one(&1, &2, creds, image_ids)) do
-      {:ok, handle} -> finish(handle)
+      {:ok, handle} -> finish(handle, creds[:agent_token])
       {:error, handle, reason} -> rollback(handle, reason)
     end
   end
@@ -493,7 +511,8 @@ defmodule CrowdControl.Provider.Compose do
   defp launch_one(service, {:ok, handle}, creds, image_ids) do
     case create_container(handle, service, creds, image_ids) do
       {:ok, id} -> bring_up(add_container(handle, service.name, id), service, id)
-      {:error, reason} -> {:halt, {:error, handle, reason}}
+      {:error, reason, nil} -> {:halt, {:error, handle, reason}}
+      {:error, reason, id} -> {:halt, {:error, add_container(handle, service.name, id), reason}}
     end
   end
 
@@ -516,18 +535,14 @@ defmodule CrowdControl.Provider.Compose do
     end
   end
 
-  defp finish(handle) do
-    case await_endpoint(handle) do
+  defp finish(handle, token) do
+    case await_endpoint(handle, token) do
       {:ok, endpoint} -> {:ok, handle, endpoint}
       {:error, reason} -> rollback(handle, reason)
     end
   end
 
-  # Unconditional, not best-effort-on-some-paths. A leaked stack is N resources
-  # rather than one, and a leaked network is worse than untidy: its name is
-  # derived from the session key, so the next acquire for that session inherits
-  # it. No drain here: a stack that never finished coming up has shipped
-  # nothing worth waiting for.
+  # No drain: a stack that never finished coming up has shipped nothing.
   defp rollback(handle, reason) do
     _ = teardown(handle, @teardown_attempts)
     {:error, reason}
@@ -535,7 +550,7 @@ defmodule CrowdControl.Provider.Compose do
 
   # --- networks ---
 
-  defp create_sandbox_network(handle, network) do
+  defp sandbox_network(handle, network) do
     body =
       %{
         "Name" => handle.sandbox_network,
@@ -545,71 +560,45 @@ defmodule CrowdControl.Provider.Compose do
       }
       |> maybe_put("Options", presence(network.options))
 
-    create_network(handle, body)
+    {:network, body}
   end
 
   # `enable_ip_masquerade=false` is not configurable: it is the only reason the
   # forwarder — the one container the host can reach — has no internet of its
   # own. Non-internal it must be, or `PortBindings` are silently discarded.
-  defp create_publish_network(handle) do
-    create_network(handle, %{
-      "Name" => handle.publish_network,
-      "Driver" => "bridge",
-      "Options" => %{"com.docker.network.bridge.enable_ip_masquerade" => "false"},
-      "Labels" => network_labels(handle, "pub")
-    })
+  defp publish_network(handle) do
+    {:network,
+     %{
+       "Name" => handle.publish_network,
+       "Driver" => "bridge",
+       "Options" => %{"com.docker.network.bridge.enable_ip_masquerade" => "false"},
+       "Labels" => network_labels(handle, "pub")
+     }}
   end
 
-  defp create_egress_network(handle, services) do
+  defp egress_network(handle, services) do
     if Enum.any?(services, &(&1.egress == :allow)) do
-      body = %{
-        "Name" => handle.egress_network,
-        "Driver" => "bridge",
-        "Labels" => network_labels(handle, "egress")
-      }
-
-      case create_network(handle, body) do
-        {:ok, _} -> :ok
-        {:error, reason} -> {:error, reason}
-      end
+      [
+        network: %{
+          "Name" => handle.egress_network,
+          "Driver" => "bridge",
+          "Labels" => network_labels(handle, "egress")
+        }
+      ]
     else
-      :ok
+      []
     end
   end
 
-  # Extra stack networks are always internal: they exist to connect services
-  # to each other (a browser to its proxy) without a route anywhere. The only
-  # way out of a stack stays the `-egress` bridge, reached by `egress: :allow`.
-  defp create_service_networks(handle, networks) do
-    each_ok(networks, fn network ->
-      body = %{
-        "Name" => network.full_name,
-        "Driver" => "bridge",
-        "Internal" => true,
-        "Labels" => network_labels(handle, network.name)
-      }
-
-      case create_network(handle, body) do
-        {:ok, _} -> :ok
-        {:error, reason} -> {:error, reason}
-      end
-    end)
-  end
-
-  defp create_network(handle, body) do
-    case API.request(handle.config, :post, "/networks/create", json: body) do
-      {:ok, response} ->
-        {:ok, response}
-
-      # A network left behind by a crashed run is reusable: the name is derived
-      # from the session key, the labels and posture are identical, and
-      # release/1 removes it either way.
-      {:error, {:docker, {:http_status, 409, _}}} ->
-        {:ok, :exists}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
+  # Extra stack networks are always internal: only the egress bridge routes out.
+  defp service_network(handle, network) do
+    {:network,
+     %{
+       "Name" => network.full_name,
+       "Driver" => "bridge",
+       "Internal" => true,
+       "Labels" => network_labels(handle, network.name)
+     }}
   end
 
   # Second and subsequent endpoints, after create. Create-time dual attach is
@@ -620,7 +609,9 @@ defmodule CrowdControl.Provider.Compose do
     Enum.reduce_while(secondary_networks(handle, service), :ok, fn network, :ok ->
       body = %{"Container" => id, "EndpointConfig" => %{"Aliases" => [service.name]}}
 
-      case API.request(handle.config, :post, "/networks/#{network}/connect", json: body) do
+      network_id = Map.fetch!(handle.network_ids, network)
+
+      case API.request(handle.config, :post, "/networks/#{network_id}/connect", json: body) do
         {:ok, _} -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, reason}}
       end
@@ -630,8 +621,11 @@ defmodule CrowdControl.Provider.Compose do
   # A service's first membership is its create-time endpoint, the rest are
   # connected after create, and `egress: :allow` always adds the NAT bridge
   # last — posture comes from `egress`, never from a membership list.
-  defp primary_network(handle, %{role: :forwarder}), do: handle.publish_network
-  defp primary_network(handle, service), do: hd(memberships(handle, service))
+  defp primary_network(handle, %{role: :forwarder}),
+    do: Map.fetch!(handle.network_ids, handle.publish_network)
+
+  defp primary_network(handle, service),
+    do: Map.fetch!(handle.network_ids, hd(memberships(handle, service)))
 
   defp secondary_networks(handle, %{role: :forwarder}), do: [handle.sandbox_network]
 
@@ -649,43 +643,26 @@ defmodule CrowdControl.Provider.Compose do
 
   # --- volumes ---
 
-  defp create_volumes(handle, volumes) do
-    each_ok(volumes, fn volume ->
-      body =
-        %{"Name" => volume.full_name, "Labels" => volume_labels(handle, volume.name)}
-        |> maybe_put("Driver", volume.driver)
+  defp volume(handle, volume) do
+    body =
+      %{"Name" => volume.full_name, "Labels" => volume_labels(handle, volume.name)}
+      |> maybe_put("Driver", volume.driver)
 
-      case API.request(handle.config, :post, "/volumes/create", json: body) do
-        {:ok, _} -> :ok
-        {:error, reason} -> {:error, reason}
-      end
-    end)
+    {:volume, body}
   end
 
   # --- containers ---
 
   defp create_container(handle, service, creds, image_ids) do
     name = container_name(handle, service)
+    body = container_body(handle, service, creds, image_ids)
 
-    case API.request(handle.config, :post, "/containers/create",
-           params: [name: name],
-           json: container_body(handle, service, creds, image_ids)
-         ) do
-      {:ok, %{"Id" => id}} ->
-        {:ok, id}
+    case Resources.create(handle.config, :container, name, body) do
+      {:error, {:docker, {:http_status, 409, _}}, nil} ->
+        {:error, {:compose, {:name_conflict, name}}, nil}
 
-      # Not adopted. A container of that name holds an environment this run did
-      # not write — including, possibly, a token derived from a since-rotated
-      # secret. `list_live/1` finds and destroys it; guessing that it is safe to
-      # reuse does not.
-      {:error, {:docker, {:http_status, 409, _}}} ->
-        {:error, {:compose, {:name_conflict, name}}}
-
-      {:ok, other} ->
-        {:error, {:compose, {:unexpected_create_response, other}}}
-
-      {:error, reason} ->
-        {:error, reason}
+      result ->
+        result
     end
   end
 
@@ -910,7 +887,7 @@ defmodule CrowdControl.Provider.Compose do
     |> put_api_key(handle.config[:api_key])
     |> Credentials.apply_credentials(creds)
     |> Map.merge(%{
-      "CC_SANDBOXD_TOKEN" => Provider.token(handle.session_key),
+      "CC_SANDBOXD_TOKEN" => creds[:agent_token],
       "CC_SANDBOXD_PORT" => to_string(handle.agent_port),
       "CC_SANDBOXD_BIND" => "0.0.0.0",
       "CC_SANDBOXD_CAPTURE" => handle.capture_path
@@ -1096,15 +1073,16 @@ defmodule CrowdControl.Provider.Compose do
   def reconnect(%__MODULE__{containers: []}), do: {:error, {:compose, :not_provisioned}}
 
   def reconnect(%__MODULE__{} = handle) do
-    with {:ok, endpoint} <- await_endpoint(handle) do
+    with {:ok, handle} <- API.pin_recovery_host(handle),
+         {:ok, endpoint} <- await_endpoint(handle, Provider.token(handle.session_key)) do
       {:ok, handle, endpoint}
     end
   end
 
-  defp await_endpoint(handle) do
+  defp await_endpoint(handle, token) do
     with {:ok, id} <- container_id(handle, handle.forwarder_service),
          {:ok, host_port} <- read_host_port(handle, id),
-         endpoint = endpoint(handle, host_port),
+         endpoint = endpoint(handle, host_port, token),
          :ok <- AgentAPI.await_health(endpoint, ready_timeout(handle)) do
       {:ok, endpoint}
     end
@@ -1121,10 +1099,10 @@ defmodule CrowdControl.Provider.Compose do
     end
   end
 
-  defp endpoint(handle, host_port) do
+  defp endpoint(handle, host_port, token) do
     %Endpoint{
       base_url: "http://127.0.0.1:#{host_port}",
-      token: Provider.token(handle.session_key),
+      token: token,
       req_options: ReqAdapter.req_options(handle.config[:req_adapter])
     }
   end
@@ -1137,7 +1115,6 @@ defmodule CrowdControl.Provider.Compose do
   def release(%__MODULE__{} = handle) do
     drain(handle)
     teardown(handle, @teardown_attempts)
-    :ok
   end
 
   # Services marked `drain:` (log shippers) get a graceful stop before the
@@ -1187,7 +1164,8 @@ defmodule CrowdControl.Provider.Compose do
   # rather than abandoned, because the common failure is a container that has
   # not finished going away yet.
   defp teardown(handle, attempts_left) do
-    failures = Enum.flat_map(teardown_targets(handle), &delete(handle, &1))
+    {targets, discovery_errors} = teardown_targets(handle)
+    failures = discovery_errors ++ Enum.flat_map(targets, &delete(handle, &1))
 
     cond do
       failures == [] ->
@@ -1198,15 +1176,21 @@ defmodule CrowdControl.Provider.Compose do
         teardown(handle, attempts_left - 1)
 
       true ->
-        Logger.warning("compose teardown incomplete for #{handle.project}: #{inspect(failures)}")
-        :ok
+        Logger.warning("compose teardown incomplete for #{handle.project}")
+        {:error, {:compose, {:cleanup_incomplete, failures}}}
     end
   end
 
   defp teardown_targets(handle) do
-    Enum.map(container_ids(handle), &{"/containers/#{&1}", [params: [force: true, v: true]]}) ++
-      Enum.map(networks(handle), &{"/networks/#{&1}", []}) ++
-      Enum.map(volumes(handle), &{"/volumes/#{&1}", []})
+    {networks, network_errors} = discovered(handle, "/networks", networks(handle))
+    {volumes, volume_errors} = discovered(handle, "/volumes", handle.volumes)
+
+    targets =
+      Enum.map(container_ids(handle), &{"/containers/#{&1}", [params: [force: true, v: true]]}) ++
+        Enum.map(networks, &{"/networks/#{&1}", []}) ++
+        Enum.map(volumes, &{"/volumes/#{&1}", []})
+
+    {targets, network_errors ++ volume_errors}
   end
 
   defp delete(handle, {path, opts}) do
@@ -1221,36 +1205,64 @@ defmodule CrowdControl.Provider.Compose do
 
   defp container_ids(handle), do: Enum.map(handle.containers, &elem(&1, 1))
 
-  # The three fixed names, unconditionally. A stack whose sidecars never asked
-  # for egress has no `-egress` network and the DELETE 404s, which is success —
-  # and a handle `list_live/1` rebuilt from container labels cannot know either
-  # way, so guessing "it probably doesn't exist" is how one gets leaked. Extra
-  # `:networks` come from the same two sources as volumes, below.
+  # Newly acquired handles know exactly which networks were created. The
+  # project names are still needed for labels and older/rebuilt handles.
+  defp networks(%{network_ids: ids} = handle) when is_map(ids) do
+    names = [
+      handle.sandbox_network,
+      handle.publish_network,
+      handle.egress_network | handle.networks
+    ]
+
+    for name <- names, id = ids[name], do: id
+  end
+
   defp networks(%__MODULE__{project: nil}), do: []
 
   defp networks(handle) do
-    Enum.uniq(
-      [handle.sandbox_network, handle.publish_network, handle.egress_network] ++
-        Map.get(handle, :networks, []) ++ discovered(handle, "/networks")
-    )
+    [
+      handle.sandbox_network,
+      handle.publish_network,
+      handle.egress_network
+      | Map.get(handle, :networks, [])
+    ]
   end
 
-  # Two sources, for two different handles. The persisted list is what an
-  # acquire-path or rolled-back handle knows; the label query is the only thing
-  # that works for a handle `list_live/1` rebuilt from container labels, which
-  # would otherwise leak every named volume the reaper reaps.
-  defp volumes(handle), do: Enum.uniq(handle.volumes ++ discovered(handle, "/volumes"))
+  # Acquisition knows exactly which objects this attempt created. Never
+  # expand a partial rollback using a project-wide label query. Older and
+  # rebuilt handles need discovery; listing failure must retain the record.
+  defp discovered(%{network_ids: ids}, _path, known) when is_map(ids), do: {known, []}
+  defp discovered(%__MODULE__{session_key: nil}, _path, known), do: {known, []}
 
-  defp discovered(%__MODULE__{session_key: nil}, _path), do: []
-
-  defp discovered(handle, path) do
+  defp discovered(handle, path, known) do
     filters = JSON.encode!(%{"label" => ["crowd_control.session=#{handle.session_key}"]})
 
     case API.request(handle.config, :get, path, params: [filters: filters]) do
       # `GET /volumes` wraps its list; `GET /networks` is a bare array.
-      {:ok, %{"Volumes" => items}} when is_list(items) -> Enum.map(items, & &1["Name"])
-      {:ok, items} when is_list(items) -> Enum.map(items, & &1["Name"])
-      _ -> []
+      {:ok, %{"Volumes" => nil}} when path == "/volumes" ->
+        {known, []}
+
+      {:ok, %{"Volumes" => items}} when path == "/volumes" and is_list(items) ->
+        discovered_names(items, path, known)
+
+      {:ok, items} when path == "/networks" and is_list(items) ->
+        discovered_names(items, path, known)
+
+      {:ok, _} ->
+        {known, [{path, :unexpected_list_response}]}
+
+      {:error, reason} ->
+        {known, [{path, reason}]}
+    end
+  end
+
+  defp discovered_names(items, path, known) do
+    names = for %{"Name" => name} <- items, is_binary(name) and name != "", do: name
+
+    if length(names) == length(items) do
+      {Enum.uniq(known ++ names), []}
+    else
+      {known, [{path, :unexpected_list_response}]}
     end
   end
 
@@ -1349,13 +1361,7 @@ defmodule CrowdControl.Provider.Compose do
 
   @impl true
   def scrub(%__MODULE__{} = handle) do
-    # `Store.scrub_opts/1` drops the top-level credential keys and strips `:env`
-    # and `:files` from the `:services` specs: a service spec's `:env` is
-    # exactly where a proxy's upstream key or a database password lives. Store
-    # records are written to disk and outlive the VM, and reconnecting needs
-    # none of it: every container already holds the environment it was started
-    # with.
-    %{handle | config: API.scrub_config(handle.config)}
+    API.scrub_handle(handle)
   end
 
   # --- validation gates ---

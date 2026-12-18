@@ -57,6 +57,19 @@ defmodule Sandboxd.ApplicationTest do
       assert Jason.decode!(status_body)["started"] == false
     end
 
+    test "a daemon restart preserves a completed capture and refuses another exec" do
+      assert :ok = Application.start(:sandboxd)
+      assert :ok = Sandboxd.Exec.exec("/bin/sh", ["-c", "printf replay; exit 3"], %{})
+      assert %{final: true} = Sandboxd.Capture.await(6, 2_000)
+      assert %{exit_status: 3} = Sandboxd.Exec.status()
+      assert :ok = Application.stop(:sandboxd)
+
+      assert :ok = Application.start(:sandboxd)
+      assert {:error, :already_executed} = Sandboxd.Exec.exec("/bin/echo", ["again"], %{})
+      assert %{started: true, alive: false, exit_status: 3, bytes: 6} = Sandboxd.Exec.status()
+      assert Enum.join(Sandboxd.Capture.stream(2)) == "play"
+    end
+
     test "creates the capture file's directory", %{dir: dir} do
       assert :ok = Application.start(:sandboxd)
       assert File.dir?(dir)

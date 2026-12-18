@@ -178,6 +178,55 @@ defmodule CrowdControl.Backend.DockerUnitTest do
   end
 
   describe "reader resilience (blocker: transport error killed the session)" do
+    test "drains to half, drops cancelled frames and resumes from the delivered cursor" do
+      cursor = %{byte_offset: 10, buffer: "line"}
+      {:ok, reader} = Docker.start_reader(stream_handle(), self(), cursor)
+      mon = Process.monitor(reader)
+      assert_receive {:tail, "+11"}, 1_000
+      assert_receive {:stream, first}
+      send(reader, {first, {:ok, [data: <<1, 0::24, 4::32, "abcd", 1, 0>>]}})
+      assert_receive {:"$gen_cast", {:stdout_data, "abcd"}}
+      assert_receive {:cancel, ^first}
+      send(reader, {:cc_ack, 1})
+      refute_receive {:tail, _}, 50
+
+      send(reader, {:cc_ack, 1})
+      assert_receive {:tail, "+15"}, 1_000
+      assert_receive {:stream, second}
+      send(reader, {first, {:ok, [{:data, <<1, 0::24, 1::32, "x">>}, :done]}})
+      send(reader, {second, {:ok, [{:data, <<1, 0::24, 2::32, "ef">>}, :done]}})
+
+      assert_receive {:"$gen_cast", {:stdout_data, "ef"}}
+      assert_receive {:"$gen_cast", :eof}
+      assert_receive {:DOWN, ^mon, :process, ^reader, :normal}
+      refute_received {:"$gen_cast", _}
+    end
+
+    test "a paused reader exits when its consumer goes away, even if its caller stays" do
+      consumer = spawn_link(fn -> receive do: (:stop -> :ok) end)
+      {:ok, reader} = Docker.start_reader(stream_handle(), consumer, Backend.new_cursor())
+      mon = Process.monitor(reader)
+      assert_receive {:stream, stream}, 1_000
+      send(reader, {stream, {:ok, [data: <<1, 0::24, 4::32, "abcd">>]}})
+      assert_receive {:cancel, ^stream}
+      send(consumer, :stop)
+      assert_receive {:DOWN, ^mon, :process, ^reader, :normal}, 1_000
+      refute_received {:stream, _}
+    end
+
+    @tag capture_log: true
+    test "a mid-stream transport error ends the reader without losing prior frames" do
+      {:ok, reader} = Docker.start_reader(stream_handle(), self(), Backend.new_cursor())
+      mon = Process.monitor(reader)
+      assert_receive {:stream, stream}, 1_000
+      send(reader, {stream, {:ok, [data: <<1, 0::24, 2::32, "ab">>]}})
+      send(reader, {stream, {:error, :closed}})
+      assert_receive {:"$gen_cast", {:stdout_data, "ab"}}
+      assert_receive {:"$gen_cast", :eof}
+      assert_receive {:DOWN, ^mon, :process, ^reader, :normal}
+      refute_received {:"$gen_cast", _}
+    end
+
     test "an unreachable daemon casts :eof instead of crashing the caller" do
       # The reader is spawn_linked to its session, so any crash in it takes the
       # session down. The contract is that transport failure produces :eof.
@@ -516,6 +565,42 @@ defmodule CrowdControl.Backend.DockerUnitTest do
       assert host["ReadonlyRootfs"] == true
       assert host["Tmpfs"] == HostConfig.default_tmpfs()
     end
+  end
+
+  # Exercise Req's actual parse/cancel protocol without an Engine or a socket.
+  defp stream_handle do
+    test = self()
+
+    adapter = fn req ->
+      case req.url.path do
+        "/containers/ctr/exec" ->
+          ["tail", "-c", offset, "-f", _path] = decoded_body(req)["Cmd"]
+          send(test, {:tail, offset})
+          {req, Req.Response.new(status: 201, body: %{"Id" => "read"})}
+
+        "/exec/read/start" ->
+          ref = make_ref()
+          send(test, {:stream, ref})
+
+          body = %Req.Response.Async{
+            ref: ref,
+            pid: self(),
+            stream_fun: fn
+              ref, {ref, result} -> result
+              _, _ -> :unknown
+            end,
+            cancel_fun: fn ref -> send(test, {:cancel, ref}) end
+          }
+
+          {req, Req.Response.new(status: 200, body: body)}
+      end
+    end
+
+    %Docker{
+      container_id: "ctr",
+      tee_path: "/out",
+      config: [req_adapter: adapter, max_inflight_bytes: 4]
+    }
   end
 
   defp unique_host, do: "tcp://docker-#{System.unique_integer([:positive])}.test:2375"

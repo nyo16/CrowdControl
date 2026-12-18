@@ -65,8 +65,41 @@ defmodule CrowdControl.Backend.Docker.API do
   end
 
   @doc false
-  def scrub_config(opts) do
-    opts |> Keyword.delete(:resolved_docker_host) |> CrowdControl.Store.scrub_opts()
+  def scrub_handle(handle) do
+    opts = handle.config
+    saved = Map.get(handle, :daemon_id) || explicit_daemon_id(opts[:docker_host])
+    config = Keyword.take(opts, [:timeout, :write_timeout, :max_inflight_bytes, :ready_timeout])
+
+    # Preserve plain explicit addresses for direct reconnect. Never retain a
+    # resolved application default, URL credentials, query, or signed path.
+    config =
+      if plain_address?(opts[:docker_host]) do
+        Keyword.put(config, :docker_host, opts[:docker_host])
+      else
+        config
+      end
+
+    Map.put(%{handle | config: config}, :daemon_id, saved)
+  end
+
+  defp plain_address?(host) when is_binary(host) do
+    case URI.parse(host) do
+      %{userinfo: nil, query: nil, fragment: nil, scheme: "unix"} -> true
+      %{userinfo: nil, query: nil, fragment: nil, path: path} when path in [nil, "/"] -> true
+      _ -> false
+    end
+  end
+
+  defp plain_address?(_), do: false
+
+  @doc false
+  def pin_recovery_host(handle) do
+    opts = pin_host(handle.config)
+    saved = Map.get(handle, :daemon_id)
+
+    if is_nil(saved) or saved == daemon_id(opts),
+      do: {:ok, %{handle | config: opts}},
+      else: {:error, {:docker, :target_mismatch}}
   end
 
   @doc false

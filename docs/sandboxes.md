@@ -121,6 +121,23 @@ invalidate every persisted byte offset and silently corrupt resume — the exact
 cursor exists to prevent. `Sandboxd.Capture`'s moduledoc carries the same instruction for the agent's
 capture file. A hard cap is the right answer for a bounded resource.
 
+For `Backend.Sandboxd` the cap also applies **while disconnected**. Before a capped
+launch the client checks that authenticated `GET /v1/status` advertises
+`"max_stream_bytes"` in `capabilities`. It sends `max_stream_bytes` (a non-negative
+integer) in `POST /v1/exec`. An older v1 agent still supports uncapped sessions, but
+a capped launch fails with `{:sandboxd, :stream_limit_unsupported}` instead of
+silently running without a limit. The agent retains at most the requested bytes,
+stops the CLI on overflow and reports `stream_too_large`; `Session` reports
+`{:error, :stream_too_large}` and tears down the sandbox.
+
+The v1 status fields are `started`, `alive`, `bytes` and `exit_status`. The optional
+`error` field is null on success. A terminal error such as `capture_write_failed`,
+`capture_read_failed`, `reader_failed` or `execution_interrupted` is not a clean
+exit. Captured bytes remain replayable at their original offsets unless the file
+itself was lost. Keep the capture and its adjacent `.exec` record together for
+the sandbox lifetime. Restarting the daemon does not authorize another command,
+even when the first command produced no output.
+
 ## Byte-exact resume
 
 The cursor is `%{byte_offset: non_neg_integer(), buffer: binary()}`, and the split between its halves
@@ -292,11 +309,11 @@ the guard rather than of a failed write.
 
 ## Backpressure
 
-`net_runner`'s NIF read gives free backpressure. Nothing else in the stack does: `Req`'s `into: :self`
-and a `PodExec` socket both pile chunks into the reader's mailbox whether or not the session keeps up.
-Neither has a pause primitive.
+`Local` stops reading from the subprocess pipe until the session catches up. The remote transports
+cannot pause directly: `Req`'s `into: :self` and a `PodExec` socket both pile chunks into the reader's
+mailbox whether or not the session keeps up.
 
-But every one of these reads is *resumable by construction* — it is an offset into a file — so
+But every remote read is *resumable by construction* — it is an offset into a file — so
 "pause" is implemented as **stop reading**, and "resume" as **re-request from the offset already
 delivered**. Nothing is lost or duplicated because the offset is exact.
 
@@ -315,16 +332,17 @@ stateDiagram-v2
     Ended --> [*]
 ```
 
-The session closes the loop: after processing a chunk it sends `{:cc_ack, byte_size(data)}` to the
-reader, which decrements `inflight`. Backends whose reader never pauses — `Local` — simply ignore it.
+The session closes the loop: after processing a chunk it sends `{:cc_ack, byte_size(data)}` to
+readers that opt in with `reader_acks?/0`. Each acknowledgement reduces `inflight`.
 Resume happens at *half* the watermark rather than at zero, so a busy session does not thrash between
 cancel and re-open on every chunk.
 
-`:max_inflight_bytes` defaults to 4 MiB in all three remote backends. What differs is the mechanism
+`:max_inflight_bytes` defaults to 4 MiB in all four backends. What differs is the mechanism
 and what each does when the stream ends:
 
 | | pause | resume | stream ends |
 |---|---|---|---|
+| `Backend.Local` | stop reading stdout | read from the same pipe | EOF after the last buffered bytes |
 | `Backend.Docker` | `Req.cancel_async_response/1` | re-issue `tail -c +offset+1 -f` in a new exec | `:done` casts `:eof` — the read exec ends with the container |
 | `Backend.Kubernetes` | `API.close_exec/1` on the exec channel | open a fresh exec from the offset | a close is a *channel* failure, so it reconnects |
 | `Backend.Sandboxd` | `Req.cancel_async_response/1` | re-request `GET /v1/stream?offset=N` | asks `GET /v1/status` before believing it |
@@ -334,7 +352,7 @@ and what each does when the stream ends:
 `tail -f` never ends while the Pod lives, so a websocket close frame means the channel dropped, not
 the stream. Casting `:eof` there would end a live session over a blip. Resume is free by construction,
 so the reader reconnects instead, with jittered backoff whose ceiling is
-`min(100 * 2^(attempt-1), 2_000)` ms. `:eof` is cast only when the Pod is confirmed not `Running`, or
+`min(100 * 2^(attempt-1), 2_000)` ms. `:eof` is cast only when the Pod is terminal, deleting or gone, or
 after five consecutive failures to *establish* a stream.
 
 "Consecutive failures to establish" is a correction of something that used to be measured differently
