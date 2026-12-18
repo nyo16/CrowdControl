@@ -30,7 +30,13 @@ session_key = Store.new_key()
 opts = [image: "alpine:latest", owner: "example-lifecycle", session_key: session_key]
 
 Narrate.step(1, "provision/1 — create the sandbox, before any CLI exists")
-{:ok, handle} = Docker.provision(opts)
+
+handle =
+  case Docker.provision(opts) do
+    {:ok, handle} -> handle
+    {:error, reason} -> Mix.raise("Could not provision Docker: #{inspect(reason)}")
+  end
+
 Narrate.fact("container", String.slice(handle.container_id, 0, 12))
 Narrate.fact("fifo", handle.fifo_path)
 Narrate.fact("tee file", handle.tee_path)
@@ -40,7 +46,17 @@ Narrate.fact("tee file", handle.tee_path)
 Narrate.fact("alive?", inspect(Docker.alive?(handle)))
 
 Narrate.step(2, "exec/4 — start the CLI, detached, writing through tee")
-{:ok, handle} = Docker.exec(handle, "/bin/sh", echo_cli, %{})
+
+handle =
+  case Docker.exec(handle, "/bin/sh", echo_cli, %{}) do
+    {:ok, running} ->
+      running
+
+    {:error, reason} ->
+      Docker.destroy(handle)
+      Mix.raise("Could not start the CLI: #{inspect(reason)}")
+  end
+
 Process.sleep(500)
 
 # Called twice, this would truncate the tee file and invalidate every persisted

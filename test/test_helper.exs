@@ -7,6 +7,11 @@
 #     mix test --include k8s
 #     mix test --include omp
 #
+#     # local packaged daemon, no Docker or provider credentials
+#     (cd sandboxd && MIX_ENV=prod mix release)
+#     CC_SANDBOXD_BIN="$PWD/sandboxd/_build/prod/rel/sandboxd/bin/sandboxd" \
+#       mix test --only sandboxd_release
+#
 #     # needs `docker build --target sandbox-dev -t crowd_control/sandbox:dev .`
 #     mix test --include sandboxd
 #     mix test --include compose
@@ -17,7 +22,9 @@
 #     # runs the rendered Vector config through timberio/vector in Docker
 #     mix test --include vector
 #
-ExUnit.configure(exclude: [:docker, :k8s, :omp, :sandboxd, :compose, :gce, :vector])
+ExUnit.configure(
+  exclude: [:docker, :k8s, :omp, :sandboxd, :sandboxd_release, :compose, :gce, :vector]
+)
 
 # One agent secret for the whole suite.
 #

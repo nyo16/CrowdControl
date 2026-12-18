@@ -91,7 +91,13 @@ defmodule Mix.Tasks.CrowdControl.Contract do
   # --- 1. version ---
 
   defp check_version(bin, expected) do
-    {output, _status} = cmd(bin, ["--version"])
+    case cmd(bin, ["--version"]) do
+      {output, 0} -> version_failures(output, expected)
+      {_, status} -> ["--version failed (status #{inspect(status)})"]
+    end
+  end
+
+  defp version_failures(output, expected) do
     min = CLI.min_version()
 
     case Regex.run(~r/\d+\.\d+\.\d+/, output) do
@@ -115,8 +121,13 @@ defmodule Mix.Tasks.CrowdControl.Contract do
   # --- 2. flags ---
 
   defp check_flags(bin) do
-    {help, _status} = cmd(bin, ["--help"])
+    case cmd(bin, ["--help"]) do
+      {help, 0} -> flag_failures(bin, help)
+      {_, status} -> ["--help failed (status #{inspect(status)})"]
+    end
+  end
 
+  defp flag_failures(bin, help) do
     Enum.flat_map(CLI.contract_flags(), fn
       %{flag: flag, hidden: false} ->
         if listed?(help, flag), do: [], else: ["flag #{flag} is not listed by --help"]
@@ -137,11 +148,12 @@ defmodule Mix.Tasks.CrowdControl.Contract do
   # `claude -p --flag` with no operand: a parser that knows the flag complains
   # that its argument is missing; one that does not says "unknown option".
   defp check_hidden_flag(bin, flag) do
-    {output, _status} = cmd(bin, ["--print", flag])
+    {output, status} = cmd(bin, ["--print", flag])
 
-    if output =~ "argument missing" and output =~ flag and not (output =~ "unknown option"),
-      do: [],
-      else: ["hidden flag #{flag} is not recognised: #{inspect(String.slice(output, 0, 200))}"]
+    if is_integer(status) and status != 0 and output =~ "argument missing" and output =~ flag and
+         not (output =~ "unknown option"),
+       do: [],
+       else: ["hidden flag #{flag} is not recognised: #{inspect(String.slice(output, 0, 200))}"]
   end
 
   # --- 3. control probe ---

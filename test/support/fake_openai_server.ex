@@ -72,7 +72,9 @@ defmodule CrowdControl.FakeOpenAIServer do
         spawn(fn -> serve(socket, parent, opts) end)
         accept_loop(listen, parent, opts)
 
-      {:error, :closed} ->
+      # Closing the listener between accepts returns :einval; closing it
+      # while the accept is blocked returns :closed.
+      {:error, reason} when reason in [:closed, :einval] ->
         :ok
     end
   end

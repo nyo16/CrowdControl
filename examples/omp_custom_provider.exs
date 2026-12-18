@@ -43,8 +43,8 @@ case result do
   {:result, subtype, r} ->
     IO.puts("failed (#{subtype}): #{inspect(r["result"])}")
 
-  other ->
-    IO.puts("failed: #{inspect(other)}")
+  {:error, reason} ->
+    Mix.raise("Could not run the custom provider session: #{inspect(reason)}")
 end
 
 # --- Fan out across two endpoints, collected uniformly ---
@@ -74,13 +74,16 @@ if second do
     ])
 
   case results do
+    {:error, reasons} ->
+      Mix.raise("Could not start the provider sessions: #{inspect(reasons)}")
+
     {:timeout, partial} ->
       IO.puts("only #{length(partial)} of 2 finished in time")
 
     results when is_list(results) ->
-      Enum.each(results, fn {pid, {:result, _, %{"result" => text}}} ->
+      Enum.each(results, fn {pid, {:result, subtype, result}} ->
         IO.puts("--- #{inspect(pid)} ---")
-        IO.puts(text)
+        IO.puts(result["result"] || subtype)
       end)
   end
 end
