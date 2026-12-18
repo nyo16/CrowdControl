@@ -33,20 +33,18 @@ mix crowd_control.contract   # needs a `claude` binary on PATH (or CC_CONTRACT_B
 ```
 
 CI also compiles the package as a consumer with none of the optional
-dependencies (`:req`, `:kubereq`, `:gcp_compute`) and fails on any warning, and
-checks the nested `sandboxd` project on its own:
+dependencies (`:req`, `:kubereq`, `:telemetry`) and fails on any warning.
+The GCE adapter and `sandboxd` are separate Mix projects. From the repository root:
 
 ```sh
-cd sandboxd
-mix deps.get
-mix compile --warnings-as-errors
-mix format --check-formatted
-mix test
+(cd sandboxd && mix deps.get && mix compile --warnings-as-errors && mix format --check-formatted && mix test)
+(cd packages/crowd_control_gce && mix deps.get && mix compile --warnings-as-errors && mix format --check-formatted && mix test)
 ```
 
 Tests that need a live substrate are tagged `:docker`, `:k8s`, `:omp`,
-`:sandboxd`, `:compose`, `:gce` (billable: creates a real spot VM) and
-`:vector`, and are excluded by default (see `test/test_helper.exs`):
+`:sandboxd`, `:compose` and `:vector`, and are excluded by default (see
+`test/test_helper.exs`). The adapter's `:gce` test is also excluded by default
+and **billable** (it creates a real spot VM):
 
 ```sh
 mix test --include docker

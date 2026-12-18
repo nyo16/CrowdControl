@@ -1702,11 +1702,11 @@ sidecar and refused on the sandbox. Services address each other by name.
 
 ### GCE provider
 
-Requires the optional `:gcp_compute` dependency:
-
-```elixir
-{:gcp_compute, "~> 0.3"}
-```
+This checkout moves `CrowdControl.Provider.Gce` to
+[`:crowd_control_gce`](https://github.com/nyo16/CrowdControl/tree/master/packages/crowd_control_gce).
+Install it alongside the matching core on all nodes that manage GCE sessions.
+It supplies `:gcp_compute` and OTP `:ssh`; provider options and module names are
+unchanged. Do not add it to 0.5.x, which already includes the provider.
 
 ```elixir
 {CrowdControl.Provider.Gce,

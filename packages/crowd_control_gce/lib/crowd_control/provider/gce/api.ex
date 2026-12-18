@@ -36,15 +36,6 @@ defmodule CrowdControl.Provider.Gce.API do
   report or `Logger` metadata is not always rendered through `Inspect`.
   """
 
-  # :gcp_compute is an optional dependency, so this module must still COMPILE
-  # without it -- hence no struct patterns against any GcpCompute module
-  # anywhere below (struct expansion needs the module at compile time; plain
-  # `%{__struct__: Mod}` map patterns do not).
-  # CrowdControl.Provider.Gce.acquire/1 raises a clear message at runtime if it
-  # is genuinely missing.
-  @compile {:no_warn_undefined,
-            [GcpCompute, GcpCompute.Config, GcpCompute.Instance, GcpCompute.Instances]}
-
   # 500 per page: one owner's live sandboxes fit in a single round trip, and a
   # smaller page only multiplies the chances of a mid-pagination failure.
   @page_size 500
@@ -59,10 +50,9 @@ defmodule CrowdControl.Provider.Gce.API do
   @typedoc """
   A `%GcpCompute.Config{}`.
 
-  Opaque here on purpose: it belongs to the optional dep, it holds a live
-  token-provider argument, and it must never reach a persisted handle.
+  Holds a live token-provider argument and must never reach a persisted handle.
   """
-  @type config :: struct()
+  @type config :: GcpCompute.Config.t()
 
   @typedoc """
   One instance, flattened to plain data.
@@ -80,28 +70,6 @@ defmodule CrowdControl.Provider.Gce.API do
           labels: %{optional(String.t()) => String.t()},
           metadata: %{optional(String.t()) => String.t()}
         }
-
-  @doc """
-  Raise unless the optional `:gcp_compute` dependency is available.
-
-  Called from `Gce.acquire/1` only, so that merely
-  loading this module — as `CrowdControl.Reaper` does when it walks configured
-  backends — never raises.
-  """
-  @spec ensure_gcp_compute!() :: :ok
-  def ensure_gcp_compute! do
-    if Code.ensure_loaded?(GcpCompute.Config) do
-      :ok
-    else
-      raise """
-      CrowdControl.Provider.Gce requires the optional :gcp_compute dependency.
-
-      Add it to your deps:
-
-          {:gcp_compute, "~> 0.2"}
-      """
-    end
-  end
 
   @doc """
   Build the client config for `opts`.
@@ -125,7 +93,7 @@ defmodule CrowdControl.Provider.Gce.API do
       nil ->
         build_config(opts)
 
-      %{__struct__: GcpCompute.Config} = config ->
+      %GcpCompute.Config{} = config ->
         {:ok, config}
 
       other ->
@@ -287,14 +255,14 @@ defmodule CrowdControl.Provider.Gce.API do
   # report it directly, and a delete whose operation completed with an error
   # reports it through `httpErrorStatusCode`. Both mean the same thing to
   # release/1.
-  defp reason(%{__struct__: GcpCompute.Error, status: 404} = error),
+  defp reason(%GcpCompute.Error{status: 404} = error),
     do: {:gce, {:not_found, message(error)}}
 
-  defp reason(%{__struct__: GcpCompute.Error, reason: :api_error, status: status} = error)
+  defp reason(%GcpCompute.Error{reason: :api_error, status: status} = error)
        when is_integer(status),
        do: {:gce, {:http_status, status, message(error)}}
 
-  defp reason(%{__struct__: GcpCompute.Error, reason: :timeout} = error),
+  defp reason(%GcpCompute.Error{reason: :timeout} = error),
     do: {:gce, {:operation_timeout, message(error)}}
 
   # Deliberately no catch-all, for the reason CrowdControl.Backend.Docker.API
@@ -305,7 +273,7 @@ defmodule CrowdControl.Provider.Gce.API do
   # mistagged error — which is the trade this codebase makes everywhere else
   # (see `CrowdControl.Backend.safe/2` on why it catches `:exit` and nothing
   # more).
-  defp reason(%{__struct__: GcpCompute.Error, reason: kind} = error),
+  defp reason(%GcpCompute.Error{reason: kind} = error),
     do: {:gce, {kind, message(error)}}
 
   defp message(%{message: message}) when is_binary(message), do: message

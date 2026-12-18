@@ -7,6 +7,8 @@
 # VM's loopback. Demonstrates `CrowdControl.Provider.Gce`. No `gcloud` and no
 # IAP client are involved at runtime.
 #
+#   cd packages/crowd_control_gce
+#   mix deps.get
 #   CC_GCE_CONFIRM=yes \
 #   GCP_PROJECT=my-project \
 #   GCP_ACCESS_TOKEN=$(gcloud auth print-access-token) \
@@ -20,9 +22,7 @@
 #
 # Prerequisites:
 #
-#   * `{:gcp_compute, "~> 0.3"}` in your deps. It is `optional: true` here, so
-#     an application that wants this provider must depend on it directly. The
-#     OTP `:ssh` application is already declared by this library.
+#   * Run from the adapter project, which supplies gcp_compute and OTP :ssh.
 #
 #   * GCP credentials. The static token below is the shortest honest path for a
 #     one-shot script -- `gcloud auth print-access-token` expires in about an
@@ -46,7 +46,7 @@
 #     deletes the VM.
 #
 #   * `config :crowd_control, sandboxd_secret: ...`, as in
-#     examples/sandboxd_docker.exs. For a *different* node to reattach later,
+#     ../../examples/sandboxd_docker.exs. For a *different* node to reattach later,
 #     also put the client config where it can find it, since the persisted
 #     record deliberately carries no credentials:
 #

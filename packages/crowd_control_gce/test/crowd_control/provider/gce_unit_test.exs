@@ -78,7 +78,8 @@ defmodule CrowdControl.Provider.GceUnitTest do
   #
   # No GCP credentials, no `gcloud`, no network. Everything that genuinely
   # needs a project lives in test/crowd_control/provider/gce_test.exs.
-  use ExUnit.Case, async: true
+  # The config-resolution tests change application env.
+  use ExUnit.Case, async: false
 
   alias CrowdControl.Backend.Sandboxd.API, as: AgentAPI
   alias CrowdControl.GceFakeAgent
@@ -866,8 +867,6 @@ defmodule CrowdControl.Provider.GceUnitTest do
   # authorizing this session's derived key, plus a listening stand-in for
   # sandboxd on the VM's "loopback".
   defp fake_vm(opts \\ []) do
-    {:ok, _started} = Application.ensure_all_started(:ssh)
-
     {:ok, agent_port, agent} = GceFakeAgent.start(opts)
     on_exit(fn -> Process.exit(agent, :kill) end)
 

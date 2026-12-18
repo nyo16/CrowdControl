@@ -1,6 +1,6 @@
 # Docker and Kubernetes integration tests need a live daemon or cluster, the omp
-# provider tests need the `omp` binary plus a loopback socket, and the sandboxd,
-# compose and gce tests need a live substrate — so they are excluded by default
+# provider tests need the `omp` binary plus a loopback socket, and the sandboxd
+# and compose tests need a live substrate — so they are excluded by default
 # and the ordinary suite stays hermetic. Run them with:
 #
 #     mix test --include docker
@@ -11,13 +11,10 @@
 #     mix test --include sandboxd
 #     mix test --include compose
 #
-#     # billable: creates a real spot VM. Needs GCP credentials; see gce_test.exs.
-#     mix test --include gce
-#
 #     # runs the rendered Vector config through timberio/vector in Docker
 #     mix test --include vector
 #
-ExUnit.configure(exclude: [:docker, :k8s, :omp, :sandboxd, :compose, :gce, :vector])
+ExUnit.configure(exclude: [:docker, :k8s, :omp, :sandboxd, :compose, :vector])
 
 # One agent secret for the whole suite.
 #
@@ -25,8 +22,7 @@ ExUnit.configure(exclude: [:docker, :k8s, :omp, :sandboxd, :compose, :gce, :vect
 # application config, which is global mutable state. Modules that each set their
 # own secret in `setup` therefore race: module A configures secret X, module B
 # overwrites it with Y, and a token A derived under X no longer validates —
-# surfacing as an intermittent 401 in whichever test happens to lose. That was
-# observed as a flaky GCE tunnel failure, roughly one run in three.
+# surfacing as an intermittent 401 in whichever test happens to lose.
 #
 # Setting it once here means no module needs to touch it, so those modules stay
 # `async: true`. The only test module that legitimately mutates it is

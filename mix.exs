@@ -13,10 +13,6 @@ defmodule CrowdControl.MixProject do
     [
       app: :crowd_control,
       version: @version,
-      # Bumped from ~> 1.18 for :gcp_compute, which declares ~> 1.19. A
-      # Version.match?/2 guard in this file would have kept the 1.18 lower bound
-      # nominally alive while leaving the GCE provider untested there, and an
-      # untested bound is a claim rather than a guarantee.
       elixir: "~> 1.19",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -36,21 +32,7 @@ defmodule CrowdControl.MixProject do
 
   def application do
     [
-      # :ssh is an OTP application rather than a Hex dep, so it cannot be made
-      # `optional: true` the way :req and :kubereq are. Naming it here is the
-      # only way to get two things: a release that actually contains it (an
-      # undeclared OTP app is simply absent, and the failure surfaces at runtime
-      # on a customer's VM), and a compiler that can see
-      # `:ssh_client_key_api` — CrowdControl.Provider.Gce.Tunnel implements that
-      # behaviour, and its callback arities are exactly the thing that is easy to
-      # get wrong (`is_host_key/4` vs `/5`, `add_host_key/3` vs `/4`).
-      #
-      # The cost, stated plainly: :ssh now starts for every consumer, including
-      # those who never touch the GCE provider. It is a small supervisor tree
-      # that listens on nothing unless a daemon is explicitly started, which is
-      # a better trade than dropping `@behaviour` to silence five warnings and
-      # losing the arity check that S0.3 showed was needed.
-      extra_applications: [:logger, :ssh],
+      extra_applications: [:logger, :crypto],
       mod: {CrowdControl.Application, []}
     ]
   end
@@ -139,7 +121,6 @@ defmodule CrowdControl.MixProject do
           CrowdControl.Provider.Endpoint,
           CrowdControl.Provider.Docker,
           CrowdControl.Provider.Compose,
-          CrowdControl.Provider.Gce,
           CrowdControl.Service
         ],
         # CrowdControl.Preset.YAML is @moduledoc false, so it stays out.
@@ -170,10 +151,7 @@ defmodule CrowdControl.MixProject do
           CrowdControl.Backend.Kubernetes.Files,
           CrowdControl.Backend.Kubernetes.Services,
           CrowdControl.VersionGate,
-          CrowdControl.Backend.Sandboxd.API,
-          CrowdControl.Provider.Gce.API,
-          CrowdControl.Provider.Gce.Tunnel,
-          CrowdControl.Provider.Gce.Startup
+          CrowdControl.Backend.Sandboxd.API
         ]
       ]
     ]
@@ -182,37 +160,17 @@ defmodule CrowdControl.MixProject do
   defp deps do
     [
       {:net_runner, "~> 1.2"},
-      # Optional: only CrowdControl.Backend.Docker needs it, and the library's
-      # one-runtime-dep footprint is worth protecting. Unconditional in :test so
-      # CI always exercises the Docker backend's pure paths.
-      #
-      # `~> 0.5` is `>= 0.5.0 and < 1.0.0`, so it already admits the 0.7 that
-      # kubereq and gcp_compute now require. Docker works across all of them, and
-      # narrowing it would break Docker-only users for no reason.
+      # Docker and Sandboxd use Req directly. Keep the wider range for users
+      # who don't need Kubernetes (which requires Req 0.7).
       {:req, "~> 0.5", optional: true},
-      # Optional for the same reason as :req, and behind the same trade: only
-      # CrowdControl.Backend.Kubernetes needs it. 0.4.5 is a floor, not a
-      # preference: 0.4.4 pins `req ~> 0.6.0`, which cannot coexist with
-      # gcp_compute's `req ~> 0.7`.
-      #
-      # 0.4.5 also changed the exec/log model — its Req adapter answers a
+      # Kubereq 0.4.5 changed the exec/log model — its Req adapter answers a
       # synthetic 101 and casts the real request to the connection process, so a
       # rejected upgrade is reported *asynchronously* and its crash report
       # carries the whole %Req.Request{}. Both consequences are handled:
       # CrowdControl.Backend.Kubernetes.API normalizes the async failure, and
       # CrowdControl.LogRedactor keeps the kubeconfig out of the log.
       {:kubereq, "~> 0.4.5", optional: true},
-      # Optional, and only CrowdControl.Provider.Gce needs it. 0.3.0 is a floor:
-      # 0.2.0 could not complete a single launch against real GCP (every bodyless
-      # POST was rejected 411 for want of a Content-Length), and it is the release
-      # that requires `req ~> 0.7` for the `:decoders` hook. goth stays optional
-      # inside it, so this still adds no runtime dep the tree lacks. It is also
-      # the reason the Elixir lower bound moved to ~> 1.19.
-      {:gcp_compute, "~> 0.3", optional: true},
-      # Optional, for the same one-runtime-dep reason. Every emit goes through
-      # CrowdControl.Telemetry, which no-ops when it is absent; a caller who
-      # attaches a handler has it by definition. It is already in the tree
-      # transitively via :req and :gcp_compute.
+      # CrowdControl.Telemetry no-ops when :telemetry is absent.
       {:telemetry, "~> 1.0", optional: true},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false},
       {:stream_data, "~> 1.1", only: :test},

@@ -630,9 +630,17 @@ drained; a rolled-back `acquire/1` does not wait on a drain at all.
 ## `Provider.Gce`
 
 One Compute Engine VM per sandbox — spot by default — running `sandboxd`, reached
-through an SSH tunnel to the VM's loopback. Requires the optional `:gcp_compute`
-dependency and the OTP `:ssh` application. Nothing else: no `gcloud`, no IAP
-client, no agent on the host.
+through an SSH tunnel to the VM's loopback. This provider lives in the separate
+[`:crowd_control_gce` package](https://github.com/nyo16/CrowdControl/tree/master/packages/crowd_control_gce),
+which depends on core, `:gcp_compute` and OTP `:ssh`. No `gcloud`, IAP client
+or agent is required on the host.
+
+When upgrading from the bundled provider, install the adapter alongside the
+new core on every launching, reattaching and reaping node. Do not install it
+with the 0.5.x core: both would define the same modules. Keep the existing
+`CrowdControl.Provider.Gce` tuple and `config :crowd_control, gce: ...` settings.
+The module name on persisted handles stays the same; reading old records in
+core does not require the adapter, but operating on a VM does.
 
 ### Reachability: loopback agent, in-memory key, forwarded port
 
@@ -1075,7 +1083,7 @@ the feature is in use; a failure is `{:error, {:version, component, have, need}}
 | Enforceable egress proxy | no | yes | no |
 | Sidecars | no | yes, with `depends_on` and healthchecks | no |
 | Transport to the agent | published loopback port | published loopback port via `socat` | OTP `:ssh` local forward |
-| Extra dependency | `:req` | `:req` | `:gcp_compute`, OTP `:ssh` |
+| Extra dependency | `:req` | `:req` | `:crowd_control_gce` |
 | Orphan backstop without the BEAM | none | none | `maxRunDuration` + `DELETE` |
 | Health bound on `acquire/1` | `:ready_timeout` default `30_000` | same, plus `:health_timeout` default `60_000` for sidecars | `:ready_timeout` default `180_000`; 39.9s measured end to end |
 

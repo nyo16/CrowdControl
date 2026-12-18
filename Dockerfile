@@ -1,10 +1,8 @@
 ARG CLAUDE_CODE_VERSION=latest
 
-# One place, three stages. Bumped from 1.18.3/erlang-27.3 because mix.exs now
-# requires ~> 1.19 (:gcp_compute declares it). Debian bookworm is deliberate and
-# load-bearing for the sandboxd release: an OTP release must be built on the
-# target's glibc, and bookworm is what the sandbox image and the published
-# linux tarball both use.
+# One place, three stages. Elixir 1.19 is the minimum in mix.exs.
+# Debian bookworm matters for sandboxd: an OTP release must be built on the
+# target's glibc, and both the sandbox image and Linux tarball use bookworm.
 ARG ELIXIR_IMAGE=hexpm/elixir:1.19.6-erlang-28.5.0.5-debian-bookworm-20260824
 
 FROM ${ELIXIR_IMAGE} AS build

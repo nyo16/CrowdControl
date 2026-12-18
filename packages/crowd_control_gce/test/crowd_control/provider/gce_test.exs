@@ -79,16 +79,6 @@ defmodule CrowdControl.Provider.GceTest do
   @moduletag timeout: 900_000
 
   setup_all do
-    # Any stable value works; the secret only has to outlive this run, and
-    # generating it keeps a real one out of the environment.
-    Application.put_env(
-      :crowd_control,
-      :sandboxd_secret,
-      32 |> :crypto.strong_rand_bytes() |> Base.encode64()
-    )
-
-    on_exit(fn -> Application.delete_env(:crowd_control, :sandboxd_secret) end)
-
     {:ok, base: base_opts()}
   end
 

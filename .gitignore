@@ -1,6 +1,7 @@
 # The directory Mix will write compiled artifacts to.
 /_build/
 /sandboxd/_build/
+/packages/*/_build/
 
 # If you run "mix test --cover", coverage assets end up here.
 /cover/
@@ -8,9 +9,12 @@
 # The directory Mix downloads your dependencies sources to.
 /deps/
 /sandboxd/deps/
+/packages/*/deps/
 
 # Where third-party dependencies like ExDoc output generated docs.
 /doc/
+/packages/*/doc/
+/packages/*/cover/
 
 # Temporary files, for example, from tests.
 /tmp/
@@ -23,6 +27,7 @@ erl_crash.dump
 
 # Ignore package tarball (built via "mix hex.build").
 crowd_control-*.tar
+/packages/*/*.tar
 
 # Local agent scratch: dependency inventories, changelog notes, review reports.
 /.claude/

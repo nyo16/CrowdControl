@@ -171,8 +171,7 @@ defmodule CrowdControl.Provider.Gce.Tunnel do
   @spec open(String.t(), String.t(), keyword()) ::
           {:ok, pos_integer(), conn()} | {:error, term()}
   def open(host, session_key, opts \\ []) when is_binary(host) and is_binary(session_key) do
-    with :ok <- ensure_ssh!(),
-         {:ok, user_dir} <- user_dir() do
+    with {:ok, user_dir} <- user_dir() do
       connect_timeout = opts[:connect_timeout] || @connect_timeout
       deadline = opts[:deadline] || System.monotonic_time(:millisecond) + connect_timeout
 
@@ -345,25 +344,6 @@ defmodule CrowdControl.Provider.Gce.Tunnel do
     case File.mkdir_p(dir) do
       :ok -> {:ok, charlist(dir)}
       {:error, reason} -> {:error, {:gce, {:tunnel, {:user_dir, reason}}}}
-    end
-  end
-
-  defp ensure_ssh! do
-    case Application.ensure_all_started(:ssh) do
-      {:ok, _started} ->
-        :ok
-
-      {:error, reason} ->
-        raise """
-        CrowdControl.Provider.Gce could not start the OTP :ssh application: #{inspect(reason)}
-
-        :ssh ships with Erlang/OTP but is not started by default, and a release
-        only includes applications it can see. Add it to your own app:
-
-            def application do
-              [extra_applications: [:logger, :ssh]]
-            end
-        """
     end
   end
 

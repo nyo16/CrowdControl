@@ -3,8 +3,8 @@ defmodule CrowdControl.Provider.Gce do
   One Google Compute Engine VM per sandbox, running `sandboxd`, reached through
   an SSH tunnel to the VM's loopback.
 
-  Requires the optional `:gcp_compute` dependency and the OTP `:ssh`
-  application. Nothing else: no `gcloud`, no IAP client, no agent on the host.
+  Provided by `:crowd_control_gce`, which brings in `:gcp_compute` and the
+  OTP `:ssh` application. No `gcloud`, IAP client or agent on the host.
 
       CrowdControl.run("hello",
         backend:
@@ -263,8 +263,7 @@ defmodule CrowdControl.Provider.Gce do
 
   @impl true
   def acquire(opts) do
-    with :ok <- API.ensure_gcp_compute!(),
-         {:ok, session_key} <- fetch_session_key(opts),
+    with {:ok, session_key} <- fetch_session_key(opts),
          {:ok, name} <- instance_name(session_key),
          {:ok, config} <- API.config(opts),
          handle = handle(opts, session_key, name, config),

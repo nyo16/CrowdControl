@@ -10,6 +10,7 @@ doc/
 *.secret
 .github/
 .claude/
+packages/
 test/
 cover/
 tmp/

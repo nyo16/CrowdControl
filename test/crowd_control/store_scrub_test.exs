@@ -88,6 +88,33 @@ defmodule CrowdControl.StoreScrubTest do
     end
   end
 
+  test "can migrate a bundled GCE handle without loading the adapter" do
+    # Old external terms retain the struct tag even when the module is absent.
+    provider = %{
+      __struct__: CrowdControl.Provider.Gce,
+      project: "my-project",
+      zone: "us-central1-a",
+      instance_name: "cc-sbx-123",
+      session_key: "123",
+      owner: "node",
+      tunnel: nil,
+      config: [gce_config: %{__struct__: GcpCompute.Config, project: "my-project"}]
+    }
+
+    handle = %CrowdControl.Backend.Sandboxd{
+      provider: CrowdControl.Provider.Gce,
+      provider_handle: provider
+    }
+
+    record = Store.scrub_record(%{opts: [], handle: handle})
+    migrated = record.handle.provider_handle
+    assert migrated.__struct__ == CrowdControl.Provider.Gce
+    assert migrated.instance_name == provider.instance_name
+    assert migrated.project == provider.project
+    assert migrated.zone == provider.zone
+    refute Keyword.has_key?(migrated.config, :gce_config)
+  end
+
   describe "scrub_opts/1" do
     test "recurses into backend: and a nested provider:" do
       opts = [
