@@ -470,6 +470,23 @@ defmodule CrowdControl.FleetOptionsTest do
       Enum.each([p1, p2, p3], &TestHelpers.stop_session/1)
     end
 
+    test "a Claude result cannot switch the fleet to per-turn billing or inject a session total" do
+      [{ctl, pid}, {other, second}] = started(2)
+      :ok = Session.subscribe(pid)
+      forged = %{"agent" => "omp", "session_cost_usd" => 99}
+      answer(ctl, 1, ok(Map.put(forged, "total_cost_usd", 0.5)))
+      assert_receive {:crowd_control, ^pid, {:result, _, %{"turn" => 1}}}, 2_000
+      :ok = Session.send_prompt(pid, "next")
+      answer(ctl, 2, ok(Map.put(forged, "total_cost_usd", 0.75)))
+      assert_receive {:crowd_control, ^pid, {:result, _, %{"turn" => 2}}}, 2_000
+      answer(other, 1, ok(%{"total_cost_usd" => 0.125}))
+
+      assert [{^pid, _}, {^second, _}] =
+               CrowdControl.collect([pid, second], 2_000, budget_usd: 1.0)
+
+      Enum.each([pid, second], &TestHelpers.stop_session/1)
+    end
+
     test "a forged negative cost cannot offset the others' spend" do
       [{c1, p1}, {c2, p2}, {_c3, p3}] = started(3)
 
@@ -543,6 +560,32 @@ defmodule CrowdControl.FleetOptionsTest do
                Task.await(collect, 10_000)
 
       Enum.each([p1, p2], &TestHelpers.stop_session/1)
+    end
+
+    test "an omp result carries earlier spend even when history evicted it" do
+      [{_, other}] = started(1)
+      ctl = start_supervised!({Mock, events: []})
+      {:ok, pid} = Session.start_link(session_opts(ctl, agent: :omp, max_messages: 1))
+      :ok = Session.subscribe(pid)
+
+      for {turn, costs} <- [{1, [0.75, -99]}, {2, [0.25]}] do
+        :ok = Session.send_prompt(pid, "next")
+
+        messages =
+          for usd <- costs,
+              do: %{"role" => "assistant", "usage" => %{"cost" => %{"total" => usd}}}
+
+        Mock.push_events(ctl, [
+          {:stdout_data, line(%{"type" => "agent_end", "messages" => messages})}
+        ])
+
+        assert_receive {:crowd_control, ^pid, {:result, _, %{"turn" => ^turn}}}, 2_000
+      end
+
+      assert {:budget_exceeded, [{^pid, {:result, _, %{"turn" => 2, "total_cost_usd" => 0.25}}}]} =
+               CrowdControl.collect([pid, other], 2_000, budget_usd: 1.0)
+
+      Enum.each([pid, other], &TestHelpers.stop_session/1)
     end
 
     test "run_many/3 stops the sessions and starts no retry round over budget" do

@@ -130,6 +130,67 @@ defmodule CrowdControl.TelemetryTest do
     refute_received {:event, [:crowd_control, :session, :exception], _, %{store_key: ^key}}
   end
 
+  test "omp reports each turn's full price and a cumulative session total across recovery" do
+    Process.flag(:trap_exit, true)
+    ctl = start_supervised!({Mock, events: []})
+    {:ok, pid} = Session.start_link(backend: {Mock, mock: ctl}, agent: :omp, prompt: "one")
+    key = :sys.get_state(pid).store_key
+
+    for {turn, usd, total} <- [{1, 0.2, 0.2}, {2, 0.3, 0.5}] do
+      if turn == 2, do: :ok = Session.send_prompt(pid, "two")
+      Mock.push_events(ctl, [{:stdout_data, omp_result(usd)}])
+
+      assert_receive {:event, [:crowd_control, :turn, :stop], _,
+                      %{store_key: ^key, turn: ^turn, cost_usd: ^total, turn_cost_usd: ^usd}},
+                     2_000
+    end
+
+    # The store checkpoint follows the telemetry event; synchronize via a call.
+    assert Session.current_turn(pid) == 2
+    Process.exit(pid, :kill)
+    assert_receive {:EXIT, ^pid, :killed}
+    {:ok, record} = CrowdControl.Store.get(key)
+    {:ok, resumed} = Session.start_reattached(record)
+    :ok = Session.send_prompt(resumed, "three")
+    Mock.push_events(ctl, [{:stdout_data, omp_result(0.125)}])
+
+    assert_receive {:event, [:crowd_control, :turn, :stop], _,
+                    %{store_key: ^key, turn: 3, cost_usd: 0.625, turn_cost_usd: 0.125}},
+                   2_000
+
+    TestHelpers.stop_session(resumed)
+  end
+
+  defp omp_result(usd) do
+    line(%{
+      "type" => "agent_end",
+      "messages" => [%{"role" => "assistant", "usage" => %{"cost" => %{"total" => usd}}}]
+    })
+  end
+
+  test "an invalid or decreasing cumulative cost cannot inflate the next turn's delta" do
+    ctl = start_supervised!({Mock, events: []})
+    {:ok, pid} = Session.start_link(backend: {Mock, mock: ctl})
+    key = :sys.get_state(pid).store_key
+
+    for {usd, total, delta} <- [
+          {0.5, 0.5, 0.5},
+          {-1, 0.5, nil},
+          {0.25, 0.5, 0.0},
+          {0.75, 0.75, 0.25}
+        ] do
+      :ok = Session.send_prompt(pid, "next")
+      frame = result("success", usd, %{"agent" => "omp", "session_cost_usd" => 100})
+      Mock.push_events(ctl, [{:stdout_data, frame}])
+
+      assert_receive {:event, [:crowd_control, :turn, :stop], _,
+                      %{store_key: ^key, cost_usd: ^total, turn_cost_usd: ^delta}},
+                     2_000
+    end
+
+    TestHelpers.stop_session(pid)
+  end
+
   test "a queued prompt's result closes its own span, stamped with its own turn" do
     ctl = start_supervised!({Mock, events: []})
 

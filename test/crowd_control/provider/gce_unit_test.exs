@@ -243,6 +243,13 @@ defmodule CrowdControl.Provider.GceUnitTest do
       assert derived > 60
     end
 
+    test "a provider request timeout cannot shorten the session's VM lease" do
+      session = insert_body(timeout: 900_000)
+      scoped = insert_body(timeout: 1_000, session_timeout: 900_000)
+
+      assert scoped["scheduling"]["maxRunDuration"] == session["scheduling"]["maxRunDuration"]
+    end
+
     test "an explicit deadline is honoured" do
       assert insert_body(max_run_duration: 3_600)["scheduling"]["maxRunDuration"] == %{
                "seconds" => 3_600

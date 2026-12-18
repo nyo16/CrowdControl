@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Session results now report cumulative `session_cost_usd` alongside the
+  adapter's original `total_cost_usd`. Fleet budgets and telemetry account for
+  omp's per-turn prices across retries and recovery.
+- The top-level `:timeout` controls the session deadline. Configure backend
+  and provider request timeouts inside their respective tuples. An omp
+  `:provider` name can be used alongside a nested sandbox provider.
 - Built-in recovery records no longer retain launch configuration such as
   loaded kubeconfigs and GCE token providers. **Rotate affected credentials
   and protect backups** when [upgrading existing stores](docs/operations.md#upgrading-existing-stores).

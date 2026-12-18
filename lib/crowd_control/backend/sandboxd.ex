@@ -139,6 +139,13 @@ defmodule CrowdControl.Backend.Sandboxd do
     with :ok <- ensure_req!(),
          {:ok, provider, provider_opts, owner} <- scoped_provider(opts),
          {:ok, provider_handle, endpoint} <- provider.acquire(provider_opts) do
+      # Session has separated launch options from provider configuration.
+      # Direct provision/1 callers still supply a flat keyword list.
+      config =
+        if Keyword.has_key?(opts, :agent_opts),
+          do: Keyword.take(opts, [:agent, :agent_opts, :max_inflight_bytes, :max_stream_bytes]),
+          else: opts
+
       {:ok,
        %__MODULE__{
          provider: provider,
@@ -146,7 +153,7 @@ defmodule CrowdControl.Backend.Sandboxd do
          endpoint: endpoint,
          session_key: opts[:session_key],
          owner: owner,
-         config: opts
+         config: config
        }}
     end
   end
@@ -160,7 +167,7 @@ defmodule CrowdControl.Backend.Sandboxd do
   def exec(%__MODULE__{} = handle, executable, args, env) do
     with :ok <- stage_agent_files(handle),
          :ok <- API.exec(handle.endpoint, executable, args, env, handle.config[:max_stream_bytes]) do
-      {:ok, handle}
+      {:ok, %{handle | config: Keyword.delete(handle.config, :agent_opts)}}
     end
   end
 
@@ -178,7 +185,7 @@ defmodule CrowdControl.Backend.Sandboxd do
   defp stage_agent_files(handle) do
     handle.config
     |> Agent.resolve()
-    |> Agent.sandbox_files(handle.config)
+    |> Agent.sandbox_files(Keyword.get(handle.config, :agent_opts, handle.config))
     |> Enum.reduce_while(:ok, fn {path, body, mode}, :ok ->
       case push_file(handle, path, body, mode) do
         :ok -> {:cont, :ok}
@@ -469,7 +476,23 @@ defmodule CrowdControl.Backend.Sandboxd do
   end
 
   defp scoped_provider(opts) do
-    {provider, provider_opts} = Provider.resolve(opts)
+    {provider, provider_opts} =
+      opts
+      |> Keyword.drop([
+        :agent,
+        :agent_opts,
+        :max_inflight_bytes,
+        :max_stream_bytes,
+        :session_timeout
+      ])
+      |> Provider.resolve()
+
+    # A nested provider must not be able to relabel a session. Its own HTTP
+    # timeout is independent from the turn deadline used to size a VM lease.
+    provider_opts =
+      Keyword.merge(provider_opts, Keyword.take(opts, [:session_key, :session_timeout]))
+
+    provider_opts = provider_credentials(provider, provider_opts, opts[:agent_opts])
     owner = opts[:owner] || Store.owner_id()
 
     if (provider_opts[:owner] || owner) == owner do
@@ -478,6 +501,12 @@ defmodule CrowdControl.Backend.Sandboxd do
       {:error, :conflicting_provider_owner}
     end
   end
+
+  # Compose uses this key for the sandbox or proxy service environment.
+  defp provider_credentials(Provider.Compose, opts, agent_opts) when is_list(agent_opts),
+    do: Keyword.merge(Keyword.take(agent_opts, [:api_key]), opts)
+
+  defp provider_credentials(_provider, opts, _agent_opts), do: opts
 
   defp match_provider(
          %__MODULE__{provider: provider, provider_handle: handle} = sandbox,

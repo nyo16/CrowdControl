@@ -11,7 +11,6 @@ defmodule CrowdControl.Session.Control do
   # from an `initialize` reply have no line, so their offset is `nil`.
 
   alias CrowdControl.{Agent, SdkMcp}
-  alias CrowdControl.Agent.ClaudeCode
 
   @default_max_pending 64
 
@@ -104,17 +103,17 @@ defmodule CrowdControl.Session.Control do
   @spec new(keyword(), module()) :: t()
   def new(opts, agent) do
     capable = Agent.capable?(agent, :control)
-    features = capable and features?(opts)
+    hooks = if capable, do: hooks!(agent, opts), else: %{}
+    servers = sdk_servers!(opts)
+    features = capable and (opts[:can_use_tool] != nil or hooks != %{} or servers != %{})
 
     %__MODULE__{
       capable?: capable,
       features?: features,
       can_use_tool: callback_opt!(opts, :can_use_tool),
       on_control_request: callback_opt!(opts, :on_control_request),
-      # `:hooks` is a ClaudeCode map only on a control-capable agent; omp keeps
-      # its own path-list meaning of the same key.
-      hooks: if(capable, do: hooks!(opts), else: %{}),
-      sdk_servers: sdk_servers!(opts),
+      hooks: hooks,
+      sdk_servers: servers,
       permission_timeout: permission_timeout!(opts),
       interrupt_grace: interrupt_grace!(opts, features, Agent.capable?(agent, :interrupt)),
       idle_timeout: idle_timeout!(opts),
@@ -131,15 +130,6 @@ defmodule CrowdControl.Session.Control do
   """
   @spec default_interrupt_grace() :: pos_integer()
   def default_interrupt_grace, do: 30_000
-
-  # The options that make ClaudeCode send `initialize`: the ones that need a
-  # control-protocol CLI.
-  defp features?(opts) do
-    opts[:can_use_tool] != nil or nonempty_map?(opts[:hooks]) or
-      nonempty_map?(opts[:sdk_mcp_servers])
-  end
-
-  defp nonempty_map?(value), do: is_map(value) and map_size(value) > 0
 
   defp callback_opt!(opts, key) do
     case Keyword.get(opts, key) do
@@ -192,9 +182,9 @@ defmodule CrowdControl.Session.Control do
   defp unpersistable(map) when is_map(map), do: map |> Map.to_list() |> unpersistable()
   defp unpersistable(_plain), do: nil
 
-  defp hooks!(opts) do
-    opts
-    |> ClaudeCode.hook_callbacks()
+  defp hooks!(agent, opts) do
+    agent
+    |> Agent.hook_callbacks(opts)
     |> Map.new(fn {id, callback} -> {id, callback!(callback, :hooks)} end)
   end
 

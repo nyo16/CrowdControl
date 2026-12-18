@@ -202,12 +202,7 @@ defmodule CrowdControl.Agent.Omp do
 
   @behaviour CrowdControl.Agent
 
-  # Backend.Sandboxd.API for safe_path/1 only, which is pure and needs neither
-  # :req nor a live agent: :sandbox_agent_dir names a path the agent will later
-  # be asked to write, so it is validated against the same definition of "safe"
-  # rather than against a second one that could drift out of agreement with it.
-  alias CrowdControl.Backend.Sandboxd.API
-  alias CrowdControl.CLI
+  alias CrowdControl.{CLI, SandboxPath}
 
   @base_args ["--mode", "rpc"]
 
@@ -273,6 +268,21 @@ defmodule CrowdControl.Agent.Omp do
     json_schema: "omp has no structured-output mode",
     exclude_dynamic_system_prompt_sections: "omp has no switch for dynamic system prompt sections"
   ]
+
+  @impl true
+  def cost_mode, do: :per_turn
+
+  @impl true
+  def option_keys do
+    # Include unsupported flags so build_command/1 still rejects them.
+    Keyword.keys(@unsupported) ++
+      ~w(executable api_key api_url env oauth_token model provider system_prompt append_system_prompt
+         service_tier profile max_time resume thinking allowed_tools models skills cwd
+         session_dir add_dir config hooks extensions continue no_session_persistence
+         auto_approve no_tools no_lsp no_pty no_extensions no_skills no_rules no_title
+         advisor allow_home hide_thinking extra_args approval_mode permission_mode
+         streaming_behavior agent_dir sandbox_agent_dir custom_provider)a
+  end
 
   @impl true
   @spec build_command(keyword()) :: {String.t(), [String.t()], CrowdControl.Agent.env()}
@@ -574,16 +584,12 @@ defmodule CrowdControl.Agent.Omp do
 
   defp sandbox_dir!(true), do: @default_sandbox_agent_dir
 
-  # API.safe_path/1, not CLI.sanitize_path!/1: this path is resolved inside the
-  # sandbox, where Path.expand/1's host-side view of `~` and the cwd is simply
-  # the wrong answer, and where a `..` segment is an attempt to escape rather
-  # than something to helpfully normalize.
   defp sandbox_dir!(path) when is_binary(path) do
-    case API.safe_path(path) do
+    case SandboxPath.normalize(path) do
       {:ok, safe} ->
         safe
 
-      {:error, {:sandboxd, {:bad_path, why}}} ->
+      {:error, why} ->
         raise ArgumentError, ":sandbox_agent_dir #{why}; value redacted"
     end
   end
@@ -1126,6 +1132,8 @@ defmodule CrowdControl.Agent.Omp do
 
   defp assistant_text(_message), do: ""
 
-  defp cost(%{"usage" => %{"cost" => %{"total" => total}}}) when is_number(total), do: total
+  defp cost(%{"usage" => %{"cost" => %{"total" => total}}}) when is_number(total) and total >= 0,
+    do: total
+
   defp cost(_message), do: 0.0
 end

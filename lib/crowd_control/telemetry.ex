@@ -31,8 +31,9 @@ defmodule CrowdControl.Telemetry do
       Measurements `%{duration, monotonic_time}`; metadata adds `%{turn, turns,
       cost_usd, turn_cost_usd, usage, subtype, error_kind}`. `turns` lists
       every prompt the result answered (the `"turns"` of a result that
-      coalesced queued prompts, else `[turn]`). `cost_usd` is the CLI's
-      cumulative `total_cost_usd`, `turn_cost_usd` this turn's share of it,
+      coalesced queued prompts, else `[turn]`). `cost_usd` is cumulative
+      session spend (including per-turn adapters like omp), `turn_cost_usd`
+      this turn's share of it or `nil` if unreported,
       `usage` the result's token counts (`CrowdControl.Result.usage/1`, `nil`
       when the agent sent none), and `error_kind` the `CrowdControl.Error`
       kind from `CrowdControl.Result.classify/1` (`nil` for a successful turn).
