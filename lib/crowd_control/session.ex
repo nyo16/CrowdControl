@@ -189,19 +189,22 @@ defmodule CrowdControl.Session do
 
   require Logger
 
-  alias CrowdControl.{
-    Agent,
-    Backend,
-    Cleanup,
-    Protocol,
-    RateLimit,
-    Result,
-    SdkMcp,
-    Store,
-    Telemetry
-  }
+  alias CrowdControl.{Agent, Backend, Cleanup, Protocol, Store}
 
-  alias CrowdControl.Session.{Collectors, Control, Cost, Options}
+  alias CrowdControl.Session.{
+    Callbacks,
+    Collectors,
+    Control,
+    Deadlines,
+    History,
+    Instrumentation,
+    Lifecycle,
+    Options,
+    Outbound,
+    Output,
+    Recovery,
+    Turns
+  }
 
   @default_timeout 300_000
   # 1 MiB, matching the `maxFrameBytes` omp advertises in its ready frame. A
@@ -212,12 +215,6 @@ defmodule CrowdControl.Session do
 
   # The host-side wait for a control request's answer; the CLI has none.
   @control_timeout 60_000
-  # How long a reattached session waits for its `initialize` reply before it
-  # falls back to the permission requests it persisted.
-  @reattach_reply_timeout 60_000
-  # How far back an echoed uuid is looked up when it matches no open turn;
-  # Claude Code caps a result's `user_message_uuids` at 64.
-  @late_turns 64
 
   defstruct [
     :agent,
@@ -239,7 +236,7 @@ defmodule CrowdControl.Session do
     :max_messages,
     # Monotonic start, for the session stop event's duration.
     :started_at,
-    # Set by a line that ends the session (a too-old CLI); consume_lines stops.
+    # Set by a line that ends the session (a too-old CLI); Output stops consuming lines.
     :fatal,
     :cost,
     status: :starting,
@@ -255,7 +252,7 @@ defmodule CrowdControl.Session do
     history: %{messages: :queue.new(), count: 0, evicted_result: nil},
     prompt_seq: 0,
     # The highest turn a result has been attributed to; prompts above it are
-    # still waiting for theirs. Persisted with `prompt_seq` (see persist/1).
+    # still waiting for theirs. Persisted with `prompt_seq` (see Recovery.persist/1).
     attributed_seq: 0,
     # `{monotonic start of the turn in flight, prompts queued behind it}`, or
     # nil between turns: a queued prompt's turn starts when the one before it
@@ -648,11 +645,11 @@ defmodule CrowdControl.Session do
       # written and the replayed lines are deduped against the restored set.
       state =
         state
-        |> restore_turns(Map.get(record, :control))
-        |> restore_deadline()
-        |> sync_idle()
+        |> Turns.restore(Map.get(record, :control))
+        |> Deadlines.restore_deadline()
+        |> Deadlines.sync_idle()
 
-      {:ok, session_started(state), {:continue, :reattach_control}}
+      {:ok, Instrumentation.session_started(state), {:continue, :reattach_control}}
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -665,7 +662,8 @@ defmodule CrowdControl.Session do
   end
 
   def init(opts) do
-    with {:ok, state} <- prepare_session(opts), do: start_turn(schedule_timeout(state), opts)
+    with {:ok, state} <- prepare_session(opts),
+         do: start_turn(Deadlines.schedule_timeout(state), opts)
   end
 
   defp prepare_session(public_opts) do
@@ -705,7 +703,7 @@ defmodule CrowdControl.Session do
     with :ok <- validate_initial_prompt(opts),
          :ok <- Agent.preflight(agent, backend, executable, env, agent_opts, backend_opts),
          {:ok, handle, reader} <-
-           start_backend(backend, backend_opts, executable, args, env, meta) do
+           Lifecycle.start_backend(backend, backend_opts, executable, args, env, meta) do
       state = %__MODULE__{
         agent: agent,
         backend: backend,
@@ -736,11 +734,14 @@ defmodule CrowdControl.Session do
   defp start_turn(state, opts) do
     # Publish the handle before a handshake or prompt can reach the sandbox.
     # If a write's outcome is unknown after a crash, recovery never repeats it.
-    persist(state)
+    Recovery.persist(state)
 
-    case write_init_frames(state) do
-      {:ok, state} -> maybe_prompt(session_started(state), Keyword.get(opts, :prompt))
-      {:error, reason} -> fail_start(state, reason)
+    case Outbound.write_init_frames(state) do
+      {:ok, state} ->
+        maybe_prompt(Instrumentation.session_started(state), Keyword.get(opts, :prompt))
+
+      {:error, reason} ->
+        fail_start(state, reason)
     end
   end
 
@@ -749,7 +750,7 @@ defmodule CrowdControl.Session do
   defp maybe_prompt(state, prompt) do
     case do_send_prompt(state, prompt) do
       {:ok, state} ->
-        persist(state)
+        Recovery.persist(state)
         {:ok, state}
 
       {:error, reason, state} ->
@@ -761,50 +762,8 @@ defmodule CrowdControl.Session do
   # has no subscribers yet, so return it to the starter after teardown.
   defp fail_start(state, reason) do
     destroy_backend(state)
-    session_stopped(state, reason)
+    Instrumentation.session_stopped(state, reason)
     {:stop, reason}
-  end
-
-  # provision -> exec -> start_reader, tearing down whatever was created if a
-  # later step fails. Without the destroy/1 on the error paths, a backend that
-  # provisions a billed sandbox and then fails to exec would leak it silently.
-  defp start_backend(backend, opts, executable, args, env, meta) do
-    with {:ok, handle} <- provision(backend, opts, meta),
-         {:ok, handle} <- exec_or_destroy(backend, handle, executable, args, env, opts),
-         {:ok, reader} <- reader_or_destroy(backend, handle, opts) do
-      {:ok, handle, reader}
-    end
-  end
-
-  defp provision(backend, opts, meta) do
-    Telemetry.span([:crowd_control, :backend, :provision], meta, fn ->
-      result = backend.provision(opts)
-      {result, Map.put(meta, :result, if(match?({:ok, _}, result), do: :ok, else: :error))}
-    end)
-  end
-
-  defp exec_or_destroy(backend, handle, executable, args, env, opts) do
-    case backend.exec(handle, executable, args, env) do
-      {:ok, handle} -> {:ok, handle}
-      {:error, reason} -> destroy_and_return(backend, handle, reason, opts)
-    end
-  end
-
-  defp reader_or_destroy(backend, handle, opts) do
-    case backend.start_reader(handle, self(), Backend.new_cursor()) do
-      {:ok, reader} -> {:ok, reader}
-      {:error, reason} -> destroy_and_return(backend, handle, reason, opts)
-    end
-  end
-
-  defp destroy_and_return(backend, handle, reason, opts) do
-    if Backend.reattachable?(backend) do
-      Cleanup.run(backend, handle, opts[:session_key], opts[:owner])
-    else
-      Cleanup.destroy(backend, handle, opts[:session_key])
-    end
-
-    {:error, reason}
   end
 
   @impl true
@@ -813,8 +772,8 @@ defmodule CrowdControl.Session do
       :ok ->
         case state.status do
           status when status in [:starting, :running] ->
-            state = state |> accept_prompt(prompt) |> schedule_timeout()
-            persist(state)
+            state = state |> accept_prompt(prompt) |> Deadlines.schedule_timeout()
+            Recovery.persist(state)
             {:reply, :ok, state}
 
           # A result ends a *turn*, not the process: `omp --mode rpc` and
@@ -823,8 +782,10 @@ defmodule CrowdControl.Session do
           # impossible for every CLI that outlives its first result. Only an
           # exited subprocess (teardown attempted on EOF) is really terminal.
           :completed when is_nil(state.cleanup_result) ->
-            state = %{state | status: :running} |> accept_prompt(prompt) |> schedule_timeout()
-            persist(state)
+            state =
+              %{state | status: :running} |> accept_prompt(prompt) |> Deadlines.schedule_timeout()
+
+            Recovery.persist(state)
             {:reply, :ok, state}
 
           status ->
@@ -849,7 +810,7 @@ defmodule CrowdControl.Session do
   end
 
   def handle_call({:subscribe, pid}, _from, state) do
-    replay_history(state, pid)
+    History.replay(state, pid)
     subscribers = Map.put_new_lazy(state.subscribers, pid, fn -> Process.monitor(pid) end)
     {:reply, :ok, %{state | subscribers: subscribers}}
   end
@@ -871,8 +832,8 @@ defmodule CrowdControl.Session do
     # CLI could not receive is the caller's error and the request stays open.
     with {key, entry} <- Control.find(state.control, request_id),
          reply when is_tuple(reply) <- Control.reply(entry, decision),
-         {:ok, frame} <- encode_reply(state, request_id, reply) do
-      state = state |> deliver(key, entry, reply, frame, :respond) |> settle()
+         {:ok, frame} <- Callbacks.encode_reply(state, request_id, reply) do
+      state = state |> Callbacks.deliver(key, entry, reply, frame, :respond) |> settle()
       {:reply, :ok, state}
     else
       nil -> {:reply, :ok, state}
@@ -882,13 +843,13 @@ defmodule CrowdControl.Session do
 
   def handle_call({:control, request, timeout, capability}, from, state) do
     with true <- Agent.capable?(state.agent, capability) || {:error, :unsupported},
-         {:ok, request} <- wire_request(state, request) do
+         {:ok, request} <- Outbound.wire_request(state, request) do
       {id, control} = Control.next_request_id(state.control)
-      state = put_control(state, control)
+      state = Control.put(state, control)
 
-      with {:ok, frame} <- encode_frame(state, {:request, id, request}),
-           :ok <- write_frame(state, frame) do
-        {:noreply, track_outbound(state, id, from, timeout, requested_mode(request))}
+      with {:ok, frame} <- Control.encode_frame(state, {:request, id, request}),
+           :ok <- Lifecycle.write_frame(state, frame) do
+        {:noreply, Outbound.track(state, id, from, timeout, Outbound.requested_mode(request))}
       else
         :error -> {:reply, {:error, {:invalid_request, request}}, state}
         {:error, reason} -> {:reply, {:error, {:write_failed, reason}}, state}
@@ -911,40 +872,10 @@ defmodule CrowdControl.Session do
     do: {:noreply, Collectors.unsubscribe(state, tag)}
 
   def handle_cast({:stdout_data, data}, state) do
-    buffer = state.buffer <> data
-    {lines, remainder} = Protocol.split_lines(buffer)
-
-    cond do
-      byte_size(remainder) > state.max_line_bytes ->
-        stop_line_too_large(state)
-
-      exceeds_stream_cap?(state, byte_size(data)) ->
-        stop_stream_too_large(state)
-
-      true ->
-        # Where the first complete line starts in the CLI's output: the partial
-        # line carried over sits at the end of every byte delivered so far. A
-        # control request is keyed by this offset, which is the same however
-        # the bytes were chunked -- so a replayed request is recognisable.
-        line_offset = state.byte_offset - byte_size(state.buffer)
-
-        # Both halves of the cursor advance here, in one clause. `byte_offset`
-        # counts every byte the reader has delivered; `buffer` is the partial line
-        # among them that has not been consumed yet. Reattach reads from the
-        # offset and prepends the buffer, so a line split across a crash rejoins
-        # exactly -- which only holds if these two can never disagree.
-        state = %{
-          state
-          | buffer: remainder,
-            byte_offset: state.byte_offset + byte_size(data)
-        }
-
-        # Any bytes are a sign of life, keep_alive included, which
-        # consume_lines/3 drops before anything else would see it.
-        state
-        |> reset_idle()
-        |> consume_lines(lines, line_offset)
-        |> lines_consumed(byte_size(data))
+    case Output.consume(state, data) do
+      {:error, :line_too_large} -> stop_line_too_large(state)
+      {:error, :stream_too_large} -> stop_stream_too_large(state)
+      %{} = state -> lines_consumed(state, byte_size(data))
     end
   end
 
@@ -952,7 +883,7 @@ defmodule CrowdControl.Session do
 
   def handle_cast({:reader_error, reason}, state) do
     state = destroy_backend(state)
-    broadcast(state, {:error, reason})
+    History.broadcast(state, {:error, reason})
     {:stop, :normal, %{state | status: :error}}
   end
 
@@ -960,13 +891,13 @@ defmodule CrowdControl.Session do
     # The reader closed its endpoint, not the sandbox. Leave the last
     # committed offset and handle for reattachment, including on terminate.
     state = shutdown_control(%{state | backend_state: nil, status: :error})
-    broadcast(state, {:error, reason})
+    History.broadcast(state, {:error, reason})
     {:stop, :normal, state}
   end
 
   def handle_cast(:eof, state) do
     exit_status =
-      case await_exit(state, 1_000) do
+      case Lifecycle.await_exit(state, 1_000) do
         {:ok, status} -> status
         _ -> nil
       end
@@ -983,29 +914,29 @@ defmodule CrowdControl.Session do
     # Destroy before broadcasting: a subscriber that receives {:exit, _} is
     # entitled to assume backend teardown has already run.
     state = destroy_backend(state)
-    broadcast(state, {:exit, exit_status})
+    History.broadcast(state, {:exit, exit_status})
     {:noreply, state}
   end
 
   @impl true
   def handle_continue({:launch, owner, ticket, opts}, :starting) do
     CrowdControl.Fleet.launch(owner, ticket, fn -> prepare_launch(opts) end, fn state ->
-      start_turn(schedule_timeout(state), opts)
+      start_turn(Deadlines.schedule_timeout(state), opts)
     end)
   end
 
   def handle_continue(:dispatch_control, state) do
-    {:noreply, state |> dispatch_received() |> settle()}
+    {:noreply, state |> Callbacks.dispatch_received() |> settle()}
   end
 
   def handle_continue(:reattach_control, state) do
-    state = write_reattach_frames(state)
+    state = Outbound.write_reattach_frames(state)
 
     if state.control.features? or map_size(state.control.pending) > 0 do
       state =
         state
-        |> answer_unrecoverable()
-        |> dispatch_received()
+        |> Recovery.answer_unrecoverable()
+        |> Callbacks.dispatch_received()
         |> settle()
 
       {:noreply, state}
@@ -1016,12 +947,12 @@ defmodule CrowdControl.Session do
 
   @impl true
   def handle_info({:timeout, ref, :session_timeout}, %{timeout_ref: ref} = state) do
-    state = put_control(%{state | timeout_ref: nil}, %{state.control | turn_deadline_at: nil})
+    state = Control.put(%{state | timeout_ref: nil}, %{state.control | turn_deadline_at: nil})
     on_deadline(state, :session_expired)
   end
 
   def handle_info({:timeout, ref, :idle_timeout}, %{control: %{idle_ref: ref}} = state),
-    do: on_deadline(put_control(state, %{state.control | idle_ref: nil}), :idle_expired)
+    do: on_deadline(Control.put(state, %{state.control | idle_ref: nil}), :idle_expired)
 
   def handle_info({:timeout, ref, :interrupt_grace}, %{control: %{grace_ref: ref}} = state) do
     Logger.warning("Session produced no result within interrupt_grace after its deadline")
@@ -1034,7 +965,7 @@ defmodule CrowdControl.Session do
       Logger.warning("Permission request #{elem(key, 0)} timed out; denying")
 
       state
-      |> answer(key, {:permission, {:deny, "permission timed out"}}, :timeout)
+      |> Callbacks.answer(key, {:permission, {:deny, "permission timed out"}}, :timeout)
       |> settle()
       |> noreply()
     else
@@ -1044,7 +975,7 @@ defmodule CrowdControl.Session do
 
   def handle_info({:timeout, ref, {:control_timeout, id}}, state) do
     case Map.fetch(state.control.outbound, id) do
-      {:ok, %{timer: ^ref}} -> state |> outbound_timeout(id) |> settle() |> noreply()
+      {:ok, %{timer: ^ref}} -> state |> Outbound.timeout(id) |> settle() |> noreply()
       _stale -> {:noreply, state}
     end
   end
@@ -1054,8 +985,8 @@ defmodule CrowdControl.Session do
 
   def handle_info({:control_result, key, result}, state) do
     state
-    |> take_task(key)
-    |> callback_result(key, result)
+    |> Callbacks.take_task(key)
+    |> Callbacks.result(key, result)
     |> settle()
     |> noreply()
   end
@@ -1074,7 +1005,7 @@ defmodule CrowdControl.Session do
         {:noreply, state}
 
       {key, _task} ->
-        state |> take_task(key) |> callback_down(key, reason) |> settle() |> noreply()
+        state |> Callbacks.take_task(key) |> Callbacks.down(key, reason) |> settle() |> noreply()
     end
   end
 
@@ -1088,7 +1019,7 @@ defmodule CrowdControl.Session do
   def terminate(_reason, :starting), do: :ok
 
   def terminate(reason, state) do
-    if state.persist? and not clean_exit?(reason) do
+    if state.persist? and not Lifecycle.clean_exit?(reason) do
       # Don't let a callback exception destroy a recoverable sandbox. Its
       # last committed cursor, not this process's in-flight state, is durable.
       shutdown_control(state)
@@ -1096,7 +1027,7 @@ defmodule CrowdControl.Session do
       destroy_backend(state)
     end
 
-    session_stopped(state, reason)
+    Instrumentation.session_stopped(state, reason)
     :ok
   end
 
@@ -1148,30 +1079,10 @@ defmodule CrowdControl.Session do
     end
   end
 
-  # Every write to the CLI goes through here, so a failure is always seen.
-  @spec write_frame(t(), iodata()) :: :ok | {:error, term()}
-  defp write_frame(%{backend_state: nil}, _frame), do: {:error, :closed}
-  defp write_frame(state, frame), do: state.backend.write(state.backend_state, frame)
-
-  # Handshake frames the CLI needs before it will behave (omp's `get_state`,
-  # which is what makes a session id observable). Written before the initial
-  # prompt so the id lands first, exactly where Claude Code emits its own
-  # system/init.
-  @spec write_init_frames(t()) :: {:ok, t()} | {:error, term()}
-  defp write_init_frames(state) do
-    state.agent.init_frames(state.agent_opts)
-    |> Enum.reduce_while({:ok, state}, fn frame, {:ok, acc} ->
-      case write_frame(acc, frame) do
-        :ok -> {:cont, {:ok, track_init_frame(acc, frame)}}
-        {:error, reason} -> {:halt, {:error, {:handshake_failed, reason}}}
-      end
-    end)
-  end
-
   # A prompt accepted while the deadline's interrupt grace runs starts a new
   # turn with a fresh deadline; the old grace timer must not destroy it.
   defp accept_prompt(state, prompt) do
-    state = clear_grace(state)
+    state = Deadlines.clear_grace(state)
 
     case do_send_prompt(state, prompt) do
       {:ok, state} ->
@@ -1179,7 +1090,7 @@ defmodule CrowdControl.Session do
 
       {:error, reason, state} ->
         Logger.error("Session could not write prompt: #{inspect(reason)}")
-        broadcast(state, {:error, reason})
+        History.broadcast(state, {:error, reason})
         state
     end
   end
@@ -1194,15 +1105,11 @@ defmodule CrowdControl.Session do
     # Reserve the turn even on an ambiguous write; never reuse its UUID.
     state = %{state | prompt_seq: turn, history: %{state.history | evicted_result: nil}}
 
-    case write_frame(state, encoded) do
-      :ok -> {:ok, state |> turn_started() |> sync_idle()}
+    case Lifecycle.write_frame(state, encoded) do
+      :ok -> {:ok, state |> Instrumentation.turn_started() |> Deadlines.sync_idle()}
       {:error, reason} -> {:error, {:write_failed, reason}, state}
     end
   end
-
-  defp await_exit(%{backend_state: nil}, _timeout), do: :timeout
-
-  defp await_exit(state, timeout), do: state.backend.await_exit(state.backend_state, timeout)
 
   # Clearing :backend_state is what keeps teardown idempotent across the four
   # paths that can reach it (:eof, :stop, :session_timeout, terminate/2) --
@@ -1228,62 +1135,9 @@ defmodule CrowdControl.Session do
         # EOF leaves this process alive for history reads. It can no longer
         # checkpoint or drive the sandbox, so don't block a cleanup retry.
         if state.persist?, do: Registry.unregister(CrowdControl.SessionRegistry, state.store_key)
-        broadcast(state, {:error, :cleanup_failed})
+        History.broadcast(state, {:error, :cleanup_failed})
         %{state | cleanup_result: {:error, {:cleanup_failed, reason}}}
     end
-  end
-
-  # Persistence is skipped entirely for backends that cannot reattach -- a store
-  # write per stdout chunk is real overhead, and Backend.Local has nothing to
-  # reattach to. A torn-down session must not write either, or a late callback
-  # result would resurrect the record destroy_backend/1 just deleted.
-  defp persist(%{persist?: false}), do: :ok
-  defp persist(%{backend_state: nil}), do: :ok
-
-  defp persist(state) do
-    Store.put(
-      state.store_key,
-      Store.build(
-        key: state.store_key,
-        session_id: state.session_id,
-        backend: state.backend,
-        # Both the handle and the opts are scrubbed of credentials before they
-        # touch the store -- a record can outlive the VM on disk, and nothing
-        # about reattaching needs an API key. `state.opts` was scrubbed once,
-        # by Options.persisted/2 (or came scrubbed from a record).
-        handle: Backend.scrub(state.backend, state.backend_state),
-        byte_offset: state.byte_offset,
-        buffer: state.buffer,
-        opts: state.opts,
-        owner: state.owner,
-        control:
-          state.control
-          |> Control.to_store()
-          |> Map.merge(%{turns: persisted_turns(state), cost: state.cost})
-      )
-    )
-  end
-
-  # Turn numbers live on the session, not in Control, but ride in the same
-  # Map.get-tolerant control map: a record written before they existed
-  # restores as turn 0, as every reattach did before.
-  defp persisted_turns(state),
-    do: %{prompt_seq: state.prompt_seq, attributed: state.attributed_seq}
-
-  defp restore_turns(state, %{turns: %{prompt_seq: seq, attributed: attributed}})
-       when is_integer(seq) and is_integer(attributed),
-       do: %{state | prompt_seq: seq, attributed_seq: attributed}
-
-  defp restore_turns(state, _control), do: state
-
-  # A remote sandbox writes its output to a file that grows without bound. The
-  # cap destroys the sandbox rather than rotating the file: rotation would
-  # invalidate every persisted byte offset and silently corrupt resume, which is
-  # the precise failure the offset cursor exists to prevent. `nil` = unbounded.
-  defp exceeds_stream_cap?(%{max_stream_bytes: nil}, _added), do: false
-
-  defp exceeds_stream_cap?(state, added) do
-    state.byte_offset + added > state.max_stream_bytes
   end
 
   defp stop_stream_too_large(state) do
@@ -1292,7 +1146,7 @@ defmodule CrowdControl.Session do
     )
 
     state = destroy_backend(%{state | buffer: ""})
-    broadcast(state, {:error, :stream_too_large})
+    History.broadcast(state, {:error, :stream_too_large})
     {:stop, :normal, %{state | status: :error}}
   end
 
@@ -1302,7 +1156,7 @@ defmodule CrowdControl.Session do
     )
 
     state = destroy_backend(%{state | buffer: ""})
-    broadcast(state, {:error, :line_too_large})
+    History.broadcast(state, {:error, :line_too_large})
     {:stop, :normal, %{state | status: :error}}
   end
 
@@ -1311,8 +1165,8 @@ defmodule CrowdControl.Session do
     # record before any callback runs, so a crash in between re-runs it from
     # the record, and a crash before this point replays the line instead.
     # Either way it is never lost.
-    state = sync_timer(state)
-    persist(state)
+    state = Deadlines.sync_timer(state)
+    Recovery.persist(state)
 
     if Backend.reader_acks?(state.backend), do: send(state.reader, {:cc_ack, delivered})
 
@@ -1324,217 +1178,9 @@ defmodule CrowdControl.Session do
   defp stop_fatal(state) do
     Logger.error("Session stopping: #{inspect(state.fatal)}")
     state = destroy_backend(state)
-    broadcast(state, {:error, state.fatal})
+    History.broadcast(state, {:error, state.fatal})
     {:stop, :normal, %{state | status: :error}}
   end
-
-  defp consume_lines(state, lines, offset) do
-    {state, _offset} =
-      Enum.reduce_while(lines, {state, offset}, fn line, {acc, at} ->
-        acc = if line == "", do: acc, else: handle_message(acc, acc.agent.decode_line(line), at)
-
-        if acc.fatal,
-          do: {:halt, {acc, at}},
-          else: {:cont, {acc, at + byte_size(line) + 1}}
-      end)
-
-    state
-  end
-
-  # Control frames first: none of them is history a subscriber replays.
-  defp handle_message(
-         %{control: %{capable?: true}} = state,
-         {:control_request, id, subtype, request},
-         offset
-       ),
-       do: receive_request(state, id, subtype, request, offset)
-
-  defp handle_message(state, {:control_response, id, result, envelope}, _offset),
-    do: receive_response(state, id, result, envelope)
-
-  defp handle_message(state, {:control_cancel, id}, _offset), do: cancel_request(state, id)
-
-  # "receivers must ignore it": accumulating heartbeats would fill
-  # :max_messages during a long-held control request.
-  defp handle_message(state, :keep_alive, _offset), do: state
-
-  # Claude Code reports each uuid-carrying prompt's progress (queued, started,
-  # ...). The session sends every prompt with a uuid, so passing these on would
-  # add frames to every subscriber and to `:max_messages` that no caller asked
-  # for; the result is what ends a turn.
-  defp handle_message(state, {:command_lifecycle, _frame}, _offset), do: state
-
-  defp handle_message(state, message, _offset), do: handle_message(state, message)
-
-  defp handle_message(state, {:invalid_json, raw}) do
-    Logger.debug("Session received non-JSON line: #{inspect(String.slice(raw, 0, 200))}")
-    state
-  end
-
-  defp handle_message(state, {:system_init, %{"session_id" => sid} = frame} = msg) do
-    case Agent.check_version(state.agent, {:init, frame}, state.agent_opts) do
-      :ok ->
-        state = accumulate(%{state | session_id: sid, status: :running}, msg)
-        broadcast(state, msg)
-        state
-
-      {:error, reason} ->
-        %{state | fatal: reason}
-    end
-  end
-
-  # Every result carries the turn it belongs to. `subscribe/1` replays history,
-  # so without this a collector attaching during turn 2 matches turn 1's
-  # replayed result and returns stale data instantly. The turn is the prompt
-  # whose uuid the CLI echoed; without an echo it is `prompt_seq`, the newest
-  # prompt written.
-  defp handle_message(state, {:result, subtype, map}) do
-    {state, map} = attribute(state, map)
-    {cost, map, turn_cost} = Cost.record(state.cost, Agent.cost_mode(state.agent), map)
-    msg = {:result, subtype, map}
-    state = %{state | cost: cost} |> clear_grace() |> end_turn() |> turn_stopped(msg, turn_cost)
-    state = accumulate(%{state | status: :completed}, msg)
-    broadcast(state, msg)
-    state
-  end
-
-  defp handle_message(state, {:rate_limit, frame} = msg) do
-    {:ok, rate_limit} = RateLimit.from_event(frame)
-
-    Telemetry.execute(
-      [:crowd_control, :rate_limit],
-      %{system_time: System.system_time()},
-      Map.put(meta(state), :rate_limit, rate_limit)
-    )
-
-    state = accumulate(state, msg)
-    broadcast(state, msg)
-    state
-  end
-
-  defp handle_message(state, msg) do
-    state = accumulate(state, msg)
-    broadcast(state, msg)
-    state
-  end
-
-  # Prompts written since the last attributed one are the candidates, so a
-  # session hashes one or two turns per result, not its whole history. An echo
-  # that matches none of them is a late answer to an earlier turn -- one an
-  # echo-less result (an interrupted turn) already counted as answered -- and
-  # is looked up among the last `@late_turns` turns before giving up. Only a
-  # result with no usable echo falls back to the newest prompt.
-  #
-  # The result comes from output the sandbox can write to: `"turn"` and
-  # `"turns"` are always the session's own, never whatever the line carried.
-  defp attribute(state, map) do
-    echoed = echoed_uuids(map)
-    open = attributed_turns(state, echoed, state.attributed_seq + 1, state.prompt_seq)
-
-    late =
-      if open == [] and MapSet.size(echoed) > 0,
-        do:
-          attributed_turns(
-            state,
-            echoed,
-            state.attributed_seq - @late_turns + 1,
-            state.attributed_seq
-          ),
-        else: []
-
-    case open ++ late do
-      [] ->
-        attributed = max(state.attributed_seq, state.prompt_seq)
-        map = map |> Map.delete("turns") |> Map.put("turn", state.prompt_seq)
-        {%{state | attributed_seq: attributed}, map}
-
-      turns ->
-        turn = List.last(turns)
-        attributed = max(state.attributed_seq, turn)
-
-        {%{state | attributed_seq: attributed},
-         Map.merge(map, %{"turn" => turn, "turns" => turns})}
-    end
-  end
-
-  # Claude Code 2.1.292 sends both fields; either may be the one an older or
-  # newer CLI keeps. One set, so a forged line with a huge list costs one pass.
-  defp echoed_uuids(map) do
-    list = if is_list(map["user_message_uuids"]), do: map["user_message_uuids"], else: []
-    single = map["user_message_uuid"]
-
-    for uuid <- [single | list], is_binary(uuid), into: MapSet.new(), do: uuid
-  end
-
-  defp attributed_turns(state, echoed, from, to) do
-    if MapSet.size(echoed) == 0 do
-      []
-    else
-      for turn <- max(from, 1)..to//1,
-          MapSet.member?(echoed, Protocol.prompt_uuid(state.store_key, turn)),
-          do: turn
-    end
-  end
-
-  defp accumulate(%{max_messages: 0} = state, msg), do: remember_evicted(state, msg)
-
-  defp accumulate(%{history: %{count: count} = history, max_messages: count} = state, msg) do
-    {{:value, dropped}, messages} = :queue.out(history.messages)
-    history = %{history | messages: :queue.in(msg, messages)}
-    remember_evicted(%{state | history: history}, dropped)
-  end
-
-  defp accumulate(%{history: history} = state, msg) do
-    history = %{history | messages: :queue.in(msg, history.messages), count: history.count + 1}
-    %{state | history: history}
-  end
-
-  defp remember_evicted(
-         %{prompt_seq: turn, history: %{evicted_result: nil} = history} = state,
-         {:result, _, %{"turn" => turn}} = msg
-       ),
-       do: %{state | history: %{history | evicted_result: msg}}
-
-  defp remember_evicted(state, _msg), do: state
-
-  defp broadcast(state, message) do
-    Enum.each(state.subscribers, fn {pid, _ref} ->
-      send(pid, {:crowd_control, self(), message})
-    end)
-
-    Collectors.broadcast(state.collectors, message)
-  end
-
-  # Broadcasts are fire-and-forget, so a subscriber that attaches after the CLI
-  # has already produced output would never see it -- and a caller waiting on a
-  # `{:result, _, _}` that was emitted a moment too early would block until its
-  # own deadline. Replaying the accumulated history (and the exit, if it has
-  # already happened) makes subscribe/1 safe to call at any point in the
-  # session's life. Deferred control requests are replayed too: after a
-  # reattach they are the only way a new subscriber learns of them.
-  defp replay_history(state, pid) do
-    state.history.messages
-    |> :queue.to_list()
-    |> Enum.each(&send(pid, {:crowd_control, self(), &1}))
-
-    for {{id, _offset}, %{status: :deferred} = entry} <- Control.ordered(state.control) do
-      send(pid, {:crowd_control, self(), {:control_request, id, entry.subtype, entry.request}})
-    end
-
-    if match?({:error, _}, state.cleanup_result) do
-      send(pid, {:crowd_control, self(), {:error, :cleanup_failed}})
-    end
-
-    if state.cleanup_result do
-      send(pid, {:crowd_control, self(), {:exit, state.exit_status}})
-    end
-
-    :ok
-  end
-
-  # --- Control protocol: inbound requests ---
-
-  defp put_control(state, control), do: %{state | control: control}
 
   defp noreply(state) do
     if Control.dispatchable?(state.control),
@@ -1545,774 +1191,9 @@ defmodule CrowdControl.Session do
   # After any change to the pending set: the turn timer follows it, and the
   # record follows both.
   defp settle(state) do
-    state = sync_timer(state)
-    persist(state)
+    state = Deadlines.sync_timer(state)
+    Recovery.persist(state)
     state
-  end
-
-  defp receive_request(state, id, subtype, request, offset) do
-    control = state.control
-
-    cond do
-      # The same line replayed from the capture, or a duplicate delivery of a
-      # request still in flight (the ids are unique among in-flight requests).
-      Map.has_key?(control.pending, {id, offset}) or Control.find(control, id) ->
-        Logger.debug("Session ignored a repeated control request #{id}")
-        state
-
-      map_size(control.pending) >= control.max_pending ->
-        refuse_over_cap(state, id, %{subtype: subtype, request: request, status: :received})
-
-      true ->
-        add_request(state, {id, offset}, subtype, request)
-    end
-  end
-
-  # The capture is writable from inside the sandbox, so requests can be forged
-  # in bulk; past the cap they are answered at once and never persisted, which
-  # bounds both memory and Store writes.
-  defp refuse_over_cap(state, id, entry) do
-    reply = Control.failure(entry, "too many pending control requests")
-
-    case encode_reply(state, id, reply) do
-      {:ok, frame} -> write_reply(state, id, entry, frame)
-      :error -> :ok
-    end
-
-    decision_event(state, id, entry, reply, :cap)
-
-    if state.control.cap_logged_turn == state.prompt_seq do
-      state
-    else
-      Logger.warning(
-        "Session has #{state.control.max_pending} control requests pending " <>
-          "(max_pending_control); refusing more this turn"
-      )
-
-      put_control(state, %{state.control | cap_logged_turn: state.prompt_seq})
-    end
-  end
-
-  defp add_request(state, key, subtype, request) do
-    entry = %{subtype: subtype, request: request, status: :received}
-    put_control(state, %{state.control | pending: Map.put(state.control.pending, key, entry)})
-  end
-
-  defp dispatch_received(state) do
-    Enum.reduce(Control.dispatchable(state.control), state, fn {key, entry}, acc ->
-      dispatch(acc, key, entry)
-    end)
-  end
-
-  defp dispatch(state, key, %{subtype: "can_use_tool"} = entry) do
-    case state.control.can_use_tool do
-      nil -> answer(state, key, unsupported(entry), :callback)
-      callback -> state |> start_callback(key, entry, callback) |> arm_permission_timer(key)
-    end
-  end
-
-  defp dispatch(state, key, %{subtype: "hook_callback"} = entry) do
-    callback_id = entry.request["callback_id"]
-
-    case Map.fetch(state.control.hooks, callback_id) do
-      {:ok, callback} ->
-        start_callback(state, key, entry, callback)
-
-      :error ->
-        reply = {:response, {:error, "unknown hook callback: #{inspect(callback_id)}"}}
-        answer(state, key, reply, :callback)
-    end
-  end
-
-  defp dispatch(state, key, %{subtype: "mcp_message", request: request} = entry) do
-    case Map.fetch(state.control.sdk_servers, request["server_name"]) do
-      {:ok, server} ->
-        dispatch_mcp(state, key, entry, server, request["message"])
-
-      :error ->
-        error =
-          SdkMcp.error_response(
-            Control.jsonrpc_id(request),
-            -32_601,
-            "Server #{inspect(request["server_name"])} not found"
-          )
-
-        answer(state, key, Control.mcp_reply(error), :callback)
-    end
-  end
-
-  defp dispatch(state, key, entry) do
-    case state.control.on_control_request do
-      nil -> answer(state, key, unsupported(entry), :callback)
-      callback -> start_callback(state, key, entry, callback)
-    end
-  end
-
-  # Only a tool call runs user code, and only one the gate lets through; the
-  # rest of MCP is answered inline.
-  defp dispatch_mcp(state, key, entry, server, %{"method" => "tools/call"} = message) do
-    case Control.gate(state.control, entry, entry.request["server_name"], message) do
-      {:ok, control, entry} ->
-        control = %{control | pending: Map.put(control.pending, key, entry)}
-
-        state
-        |> put_control(control)
-        |> start_task(key, fn -> SdkMcp.handle(server, message) end)
-
-      {:refused, tool_name} ->
-        Logger.warning(
-          "Session refused an unapproved SDK tool call #{elem(key, 0)}: #{inspect(tool_name)}"
-        )
-
-        error =
-          SdkMcp.error_response(
-            Control.jsonrpc_id(entry.request),
-            -32_001,
-            "tool call not approved"
-          )
-
-        answer(state, key, Control.mcp_reply(error), :gate)
-    end
-  end
-
-  defp dispatch_mcp(state, key, _entry, server, message),
-    do: answer(state, key, Control.mcp_reply(SdkMcp.handle(server, message)), :callback)
-
-  # The CLI's own wording for a subtype nobody handles, so it never waits.
-  defp unsupported(entry),
-    do: {:response, {:error, "Unsupported control request subtype: #{entry.subtype}"}}
-
-  defp start_callback(state, {id, _offset} = key, entry, callback) do
-    # Bound outside the closure, so the task copies the request and not the
-    # whole session state.
-    request = entry.request
-
-    context = %{
-      session: self(),
-      store_key: state.store_key,
-      request_id: id,
-      subtype: entry.subtype
-    }
-
-    start_task(state, key, fn -> Control.call(callback, request, context) end)
-  end
-
-  # Under CallbackSupervisor rather than in the session: a callback may block on
-  # a human, and the session has to keep reading stdout meanwhile. Monitored,
-  # not linked, so a crash becomes an answer instead of taking the session down.
-  defp start_task(state, key, fun) do
-    session = self()
-
-    case Task.Supervisor.start_child(CrowdControl.CallbackSupervisor, fn ->
-           run_callback(session, key, fun)
-         end) do
-      {:ok, pid} ->
-        control = state.control
-        ref = Process.monitor(pid)
-
-        put_control(state, %{
-          control
-          | tasks: Map.put(control.tasks, key, {pid, ref}),
-            pending: Map.update!(control.pending, key, &%{&1 | status: :dispatched})
-        })
-
-      {:error, reason} ->
-        Logger.error("Session could not start a control callback: #{inspect(reason)}")
-
-        answer(
-          state,
-          key,
-          Control.failure(state.control.pending[key], "callback crashed"),
-          :callback
-        )
-    end
-  end
-
-  # The task runs the user's code in a linked inner process and watches the
-  # session, so the callback dies with its session however the session dies.
-  # A session killed outright never reaches terminate/2 (it does not trap
-  # exits), and a reattached one runs its unanswered requests again: without
-  # this a blocked callback would live on beside its replacement. The task
-  # traps exits so a cancel (terminate_child) reaches the inner process too.
-  #
-  # The inner process is a bare spawn_link, so it inherits no `$callers`; it is
-  # given the task's own chain instead, which Task.Supervisor started as
-  # `[session]`, so the callback sees `[task, session]`. Mox and Ecto sandbox
-  # allowances granted to the session reach the user's callback. Those granted
-  # to whoever started the session don't: a GenServer has no `$callers` of its
-  # own, so the chain stops at the session.
-  defp run_callback(session, key, fun) do
-    Process.flag(:trap_exit, true)
-    session_ref = Process.monitor(session)
-    task = self()
-    callers = [task | Process.get(:"$callers", [])]
-
-    inner =
-      spawn_link(fn ->
-        Process.put(:"$callers", callers)
-        send(task, {:callback_done, self(), capture(fun)})
-      end)
-
-    receive do
-      {:callback_done, ^inner, {:ok, result}} -> send(session, {:control_result, key, result})
-      # Re-raised as the task's own exit, so the session sees the crash.
-      {:callback_done, ^inner, {:crashed, reason}} -> exit(reason)
-      {:EXIT, ^inner, reason} -> exit(reason)
-      {:DOWN, ^session_ref, :process, _pid, _reason} -> stop_inner(inner, :shutdown)
-      {:EXIT, _supervisor, reason} -> stop_inner(inner, reason)
-    end
-  end
-
-  defp capture(fun) do
-    {:ok, fun.()}
-  catch
-    :error, reason ->
-      {:crashed, {Exception.normalize(:error, reason, __STACKTRACE__), __STACKTRACE__}}
-
-    :exit, reason ->
-      {:crashed, reason}
-
-    :throw, value ->
-      {:crashed, {{:nocatch, value}, __STACKTRACE__}}
-  end
-
-  @spec stop_inner(pid(), term()) :: no_return()
-  defp stop_inner(inner, reason) do
-    Process.exit(inner, :kill)
-    exit(reason)
-  end
-
-  defp arm_permission_timer(state, key) do
-    control = state.control
-
-    case {control.permission_timeout, Map.fetch(control.pending, key)} do
-      {ms, {:ok, _entry}} when is_integer(ms) ->
-        timer = :erlang.start_timer(ms, self(), {:permission_timeout, key})
-
-        put_control(state, %{
-          control
-          | permission_timers: Map.put(control.permission_timers, key, timer)
-        })
-
-      _infinite_or_answered ->
-        state
-    end
-  end
-
-  defp take_task(state, key) do
-    case Map.pop(state.control.tasks, key) do
-      {nil, _tasks} ->
-        state
-
-      {{_pid, ref}, tasks} ->
-        Process.demonitor(ref, [:flush])
-        put_control(state, %{state.control | tasks: tasks})
-    end
-  end
-
-  defp callback_result(state, key, result) do
-    case Map.fetch(state.control.pending, key) do
-      # Answered or withdrawn while the callback ran.
-      :error ->
-        state
-
-      {:ok, %{subtype: "mcp_message"}} ->
-        answer(state, key, Control.mcp_reply(result), :callback)
-
-      {:ok, entry} ->
-        case Control.reply(entry, result) do
-          :defer ->
-            defer(state, key, entry)
-
-          :invalid ->
-            failure = Control.failure(entry, "invalid callback decision")
-
-            # The decision itself may carry tool input or secrets: not logged.
-            Logger.error(
-              "Control callback for #{elem(key, 0)} (#{entry.subtype}) returned an " <>
-                "invalid decision; answering #{Control.behavior(failure)}"
-            )
-
-            answer(state, key, failure, :callback)
-
-          reply ->
-            answer(state, key, reply, :callback)
-        end
-    end
-  end
-
-  defp callback_down(state, key, reason) do
-    case Map.fetch(state.control.pending, key) do
-      :error ->
-        state
-
-      {:ok, entry} ->
-        Logger.error("Control callback for #{elem(key, 0)} crashed: #{inspect(reason)}")
-
-        message =
-          if entry.subtype == "mcp_message", do: "tool call crashed", else: "callback crashed"
-
-        answer(state, key, Control.failure(entry, message), :callback)
-    end
-  end
-
-  defp defer(state, {id, _offset} = key, entry) do
-    control = state.control
-    broadcast(state, {:control_request, id, entry.subtype, entry.request})
-
-    put_control(state, %{
-      control
-      | pending: Map.put(control.pending, key, %{entry | status: :deferred})
-    })
-  end
-
-  # Writes the answer and forgets the request. A second answer for an id the
-  # CLI already settled is harmless ("a requester ignores responses for
-  # request_ids it is not waiting on"), so recovery may answer twice.
-  defp answer(state, {id, _offset} = key, reply, source) do
-    entry = Map.fetch!(state.control.pending, key)
-    {reply, frame} = encode_answer(state, id, entry, reply)
-    deliver(state, key, entry, reply, frame, source)
-  end
-
-  defp deliver(state, {id, _offset} = key, entry, reply, frame, source) do
-    write_reply(state, id, entry, frame)
-    decision_event(state, id, entry, reply, source)
-    state = drop_entry(state, key)
-    put_control(state, Control.answered(state.control, entry, reply))
-  end
-
-  # A decision the CLI cannot receive (a tuple or pid inside it, a malformed
-  # permission update, a tool result holding either) must not crash the
-  # session -- terminate/2 would destroy the sandbox -- so it becomes the
-  # failure answer for its request.
-  defp encode_answer(state, id, entry, reply) do
-    case encode_reply(state, id, reply) do
-      {:ok, frame} ->
-        {reply, frame}
-
-      :error ->
-        message =
-          if entry.subtype == "mcp_message",
-            do: "tool returned an unencodable result",
-            else: "unencodable decision"
-
-        failure = Control.failure(entry, message)
-
-        Logger.error(
-          "Control answer for #{id} (#{entry.subtype}) cannot be encoded as JSON; " <>
-            "answering #{Control.behavior(failure)}"
-        )
-
-        # Built from the request's own decoded JSON, so it always encodes.
-        {:ok, frame} = encode_reply(state, id, failure)
-        {failure, frame}
-    end
-  end
-
-  defp write_reply(state, id, entry, frame) do
-    case write_frame(state, frame) do
-      :ok ->
-        :ok
-
-      # A transport with a frame limit (Docker exec argv): the CLI still gets an
-      # answer, an MCP error instead of a tool result it cannot receive.
-      {:error, :frame_too_large} when entry.subtype == "mcp_message" ->
-        Logger.warning("MCP response for #{id} exceeds the backend's frame limit")
-
-        error =
-          SdkMcp.error_response(
-            Control.jsonrpc_id(entry.request),
-            -32_603,
-            "tool result too large for the session's transport"
-          )
-
-        {:ok, fallback} = encode_reply(state, id, Control.mcp_reply(error))
-
-        state
-        |> write_frame(fallback)
-        |> write_failed(state)
-
-      error ->
-        write_failed(error, state)
-    end
-  end
-
-  defp write_failed(:ok, _state), do: :ok
-
-  defp write_failed({:error, reason}, state) do
-    Logger.error("Session could not write a control answer: #{inspect(reason)}")
-    broadcast(state, {:error, {:write_failed, reason}})
-  end
-
-  defp encode_reply(state, id, {:permission, decision}),
-    do: encode_frame(state, {:permission, id, decision})
-
-  defp encode_reply(state, id, {:response, result}),
-    do: encode_frame(state, {:response, id, result})
-
-  # The adapters encode with `JSON.encode!/1`, which raises on a term JSON has
-  # no form for; every frame built from caller data goes through here instead.
-  defp encode_frame(state, message) do
-    {:ok, state.agent.encode_control(message, state.agent_opts)}
-  rescue
-    _ in [
-      Elixir.Protocol.UndefinedError,
-      ArgumentError,
-      FunctionClauseError,
-      ErlangError
-    ] ->
-      :error
-  end
-
-  defp drop_entry(state, key) do
-    control = state.control
-    {task, tasks} = Map.pop(control.tasks, key)
-    stop_callback_task(task)
-    {timer, timers} = Map.pop(control.permission_timers, key)
-    cancel_timer(timer)
-
-    put_control(state, %{
-      control
-      | pending: Map.delete(control.pending, key),
-        tasks: tasks,
-        permission_timers: timers
-    })
-  end
-
-  defp stop_callback_task(nil), do: :ok
-
-  defp stop_callback_task({pid, ref}) do
-    Process.demonitor(ref, [:flush])
-    _ = Task.Supervisor.terminate_child(CrowdControl.CallbackSupervisor, pid)
-    :ok
-  end
-
-  defp cancel_timer(nil), do: :ok
-
-  defp cancel_timer(ref) do
-    _ = Process.cancel_timer(ref)
-    :ok
-  end
-
-  # The CLI no longer needs an answer (interrupt, or answered elsewhere).
-  defp cancel_request(state, id) do
-    case Control.find(state.control, id) do
-      nil ->
-        state
-
-      {key, entry} ->
-        decision_event(state, id, entry, :cancel, :cancel)
-        state = drop_entry(state, key)
-        broadcast(state, {:control_cancelled, id})
-        state
-    end
-  end
-
-  # --- Control protocol: host-originated requests ---
-
-  # `mode` is the mode a `set_permission_mode` asks for; once the CLI accepts
-  # it, the SDK tool gate follows (bypassPermissions pre-approves every tool).
-  defp track_outbound(state, id, from, timeout, mode \\ nil) do
-    timer =
-      if is_integer(timeout), do: :erlang.start_timer(timeout, self(), {:control_timeout, id})
-
-    outbound = Map.put(state.control.outbound, id, %{from: from, timer: timer, mode: mode})
-    put_control(state, %{state.control | outbound: outbound})
-  end
-
-  defp requested_mode(%{"subtype" => "set_permission_mode", "mode" => mode}) when is_binary(mode),
-    do: mode
-
-  defp requested_mode(_request), do: nil
-
-  # The wire form of a host request, for the ones only the session can build
-  # (a turn's uuid needs the store key) or must refuse (the CLI rejects a
-  # reconnect of an SDK server, which has no connection to restart).
-  defp wire_request(state, {:rewind_files, turn, dry_run}) do
-    if turn in 1..state.prompt_seq//1 do
-      {:ok,
-       %{
-         "subtype" => "rewind_files",
-         "user_message_id" => Protocol.prompt_uuid(state.store_key, turn),
-         "dryRun" => dry_run
-       }}
-    else
-      {:error, :unknown_turn}
-    end
-  end
-
-  defp wire_request(state, %{"subtype" => "mcp_reconnect", "serverName" => name} = request) do
-    if Map.has_key?(state.control.sdk_servers, name),
-      do: {:error, :sdk_server},
-      else: {:ok, request}
-  end
-
-  defp wire_request(_state, request), do: {:ok, request}
-
-  # Registers a written handshake frame's request id, so its reply is consumed
-  # (and a rejection logged) rather than dropped unread.
-  defp track_init_frame(state, frame) do
-    case Agent.handshake_id(state.agent, frame) do
-      nil -> state
-      id -> track_outbound(state, id, :init, :infinity)
-    end
-  end
-
-  defp receive_response(state, id, result, envelope) do
-    case Map.pop(state.control.outbound, id) do
-      # Not ours, or answered after we stopped waiting.
-      {nil, _outbound} ->
-        state
-
-      {%{from: from, timer: timer} = sent, outbound} ->
-        cancel_timer(timer)
-        control = %{state.control | outbound: outbound}
-
-        control =
-          if match?({:ok, _}, result), do: Control.set_mode(control, sent.mode), else: control
-
-        route_response(put_control(state, control), from, result, envelope)
-    end
-  end
-
-  defp route_response(state, :init, {:error, message}, _envelope) do
-    Logger.warning("CLI rejected initialize: #{message}")
-    state
-  end
-
-  defp route_response(state, :init, _result, _envelope), do: state
-  defp route_response(state, :reattach, result, envelope), do: reconcile(state, result, envelope)
-
-  defp route_response(state, from, result, _envelope) do
-    GenServer.reply(from, result)
-    state
-  end
-
-  defp outbound_timeout(state, id) do
-    {%{from: from}, outbound} = Map.pop(state.control.outbound, id)
-    state = put_control(state, %{state.control | outbound: outbound})
-
-    case from do
-      :reattach ->
-        Logger.warning("No reply to initialize after reattach; using the persisted requests")
-        finish_reconcile(state)
-
-      :init ->
-        state
-
-      from ->
-        GenServer.reply(from, {:error, :timeout})
-        state
-    end
-  end
-
-  # --- Control protocol: reattach recovery ---
-
-  # `initialize` again, with the same hook ids and SDK servers. Its reply lists
-  # the permission requests the CLI is still waiting on.
-  defp write_reattach_frames(state) do
-    state.agent
-    |> Agent.reattach_frames(state.agent_opts)
-    |> Enum.reduce(state, &write_reattach_frame/2)
-  end
-
-  # A control request among them is awaited: until its reply arrives,
-  # permission requests are not dispatched (see reconcile/3).
-  defp write_reattach_frame(frame, state) do
-    with :ok <- write_frame(state, frame),
-         id when is_binary(id) <- Agent.handshake_id(state.agent, frame) do
-      timeout = Keyword.get(state.opts, :reattach_reply_timeout, @reattach_reply_timeout)
-      state = track_outbound(state, id, :reattach, timeout)
-      put_control(state, %{state.control | reconciling: true})
-    else
-      nil ->
-        state
-
-      {:error, reason} ->
-        Logger.warning("Session could not write reattach frame: #{inspect(reason)}")
-        state
-    end
-  end
-
-  # A tool call whose first run may or may not have completed is not re-run
-  # unless the tool says that is safe; the model gets an error it can act on.
-  defp answer_unrecoverable(state) do
-    unrecoverable =
-      for {key, %{subtype: "mcp_message", status: :received} = entry} <-
-            Control.ordered(state.control),
-          not mcp_idempotent?(state, entry),
-          do: {key, entry}
-
-    Enum.reduce(unrecoverable, state, fn {key, entry}, acc ->
-      error =
-        SdkMcp.error_response(
-          Control.jsonrpc_id(entry.request),
-          -32_603,
-          "host restarted; call state unknown"
-        )
-
-      answer(acc, key, Control.mcp_reply(error), :callback)
-    end)
-  end
-
-  defp mcp_idempotent?(state, %{request: request}) do
-    case Map.fetch(state.control.sdk_servers, request["server_name"]) do
-      {:ok, server} -> SdkMcp.idempotent?(server, request["message"])
-      # Answered with "not found" by dispatch, which is safe to repeat.
-      :error -> true
-    end
-  end
-
-  # An authoritative list replaces the checkpoint. A missing list or failed
-  # handshake leaves the persisted requests intact.
-  defp reconcile(state, {:ok, _response}, envelope) do
-    case Agent.pending_permissions(state.agent, envelope) do
-      nil -> finish_reconcile(state)
-      live -> reconcile_permissions(state, live)
-    end
-  end
-
-  defp reconcile(state, _result, _envelope), do: finish_reconcile(state)
-
-  defp reconcile_permissions(state, live) do
-    live_ids = MapSet.new(live, &elem(&1, 0))
-
-    settled =
-      for {{id, _offset}, %{subtype: "can_use_tool"}} <- state.control.pending,
-          not MapSet.member?(live_ids, id),
-          do: id
-
-    state = Enum.reduce(settled, state, &cancel_request(&2, &1))
-
-    state =
-      Enum.reduce(live, state, fn {id, request}, acc ->
-        if Control.find(acc.control, id),
-          do: acc,
-          else: add_request(acc, {id, nil}, "can_use_tool", request)
-      end)
-
-    finish_reconcile(state)
-  end
-
-  defp finish_reconcile(state), do: put_control(state, %{state.control | reconciling: false})
-
-  # --- Timers ---
-
-  defp now_ms, do: System.system_time(:millisecond)
-
-  defp schedule_timeout(%{timeout: nil} = state), do: state
-  defp schedule_timeout(%{timeout: :infinity} = state), do: state
-
-  defp schedule_timeout(%{timeout: timeout} = state) when is_integer(timeout) do
-    if state.timeout_ref, do: Process.cancel_timer(state.timeout_ref)
-    state = %{state | timeout_ref: nil}
-
-    # A new turn while a permission request is still open starts paused.
-    if Control.blocked?(state.control) do
-      put_control(state, %{state.control | paused_remaining_ms: timeout, turn_deadline_at: nil})
-    else
-      arm_deadline(state, timeout)
-    end
-  end
-
-  # `turn_deadline_at` is wall-clock, not monotonic: it is persisted, and a
-  # monotonic reading means nothing in another VM.
-  defp arm_deadline(state, ms) do
-    ref = :erlang.start_timer(ms, self(), :session_timeout)
-    put_control(%{state | timeout_ref: ref}, %{state.control | turn_deadline_at: now_ms() + ms})
-  end
-
-  # Both turn timers follow the pending set.
-  defp sync_timer(state), do: state |> sync_deadline() |> sync_idle()
-
-  # The turn timer stops while a human holds the turn, and resumes with what was
-  # left once nothing blocks it. Driven only by the pending set, so it is
-  # recomputed rather than counted.
-  defp sync_deadline(%{control: control} = state) do
-    blocked = Control.blocked?(control)
-
-    cond do
-      blocked and is_reference(state.timeout_ref) ->
-        # `false` means it already fired; that message no longer matches
-        # `timeout_ref`, and the deadline resumes as already due.
-        remaining =
-          case Process.cancel_timer(state.timeout_ref) do
-            ms when is_integer(ms) -> ms
-            _fired -> 0
-          end
-
-        put_control(%{state | timeout_ref: nil}, %{
-          control
-          | paused_remaining_ms: remaining,
-            turn_deadline_at: nil
-        })
-
-      not blocked and is_integer(control.paused_remaining_ms) ->
-        state
-        |> put_control(%{control | paused_remaining_ms: nil})
-        |> arm_deadline(control.paused_remaining_ms)
-
-      true ->
-        state
-    end
-  end
-
-  # A reattached session keeps the deadline its turn already had: time spent
-  # with the host down counts, so a crash loop cannot extend a turn forever.
-  # sync_timer/1 then pauses it again if a restored request still blocks, or
-  # resumes a paused remainder that nothing blocks any more.
-  defp restore_deadline(%{control: control} = state) do
-    cond do
-      not is_integer(state.timeout) ->
-        state
-
-      is_integer(control.paused_remaining_ms) ->
-        sync_timer(state)
-
-      is_integer(control.turn_deadline_at) ->
-        state
-        |> arm_deadline(max(control.turn_deadline_at - now_ms(), 0))
-        |> sync_timer()
-
-      true ->
-        schedule_timeout(state)
-    end
-  end
-
-  # The idle timer runs only while a prompt awaits its result and nothing else
-  # explains the silence: no permission request is pending, and no interrupt
-  # grace is already running. Recomputed, never paused: an answered permission
-  # request or a reattach starts a fresh `idle_timeout`.
-  defp sync_idle(%{control: %{idle_timeout: nil}} = state), do: state
-
-  defp sync_idle(%{control: control} = state) do
-    idle? =
-      state.prompt_seq > state.attributed_seq and not is_nil(state.backend_state) and
-        is_nil(control.grace_ref) and not Control.blocked?(control)
-
-    cond do
-      not idle? -> cancel_idle(state)
-      is_nil(control.idle_ref) -> arm_idle(state)
-      true -> state
-    end
-  end
-
-  # Output arrived: an armed timer starts over. An unarmed one stays unarmed
-  # until sync_idle/1 decides.
-  defp reset_idle(%{control: %{idle_ref: nil}} = state), do: state
-  defp reset_idle(state), do: state |> cancel_idle() |> arm_idle()
-
-  defp arm_idle(%{control: control} = state) do
-    ref = :erlang.start_timer(control.idle_timeout, self(), :idle_timeout)
-    put_control(state, %{control | idle_ref: ref})
-  end
-
-  defp cancel_idle(%{control: %{idle_ref: nil}} = state), do: state
-
-  defp cancel_idle(%{control: control} = state) do
-    cancel_timer(control.idle_ref)
-    put_control(state, %{control | idle_ref: nil})
   end
 
   # An agent that can stop a turn gets the chance to: `interrupt` first, and
@@ -2327,19 +1208,21 @@ defmodule CrowdControl.Session do
     if interruptible? do
       {id, control} = Control.next_request_id(state.control)
       control = %{control | deadline_reason: reason}
-      state = put_control(state, control)
+      state = Control.put(state, control)
 
       frame =
         state.agent.encode_control({:request, id, %{"subtype" => "interrupt"}}, state.agent_opts)
 
-      case write_frame(state, frame) do
+      case Lifecycle.write_frame(state, frame) do
         :ok ->
           Logger.warning(
             "#{deadline_message(state, reason)}; interrupting (grace #{control.interrupt_grace}ms)"
           )
 
           grace = :erlang.start_timer(control.interrupt_grace, self(), :interrupt_grace)
-          {:noreply, state |> put_control(%{control | grace_ref: grace}) |> cancel_idle()}
+
+          {:noreply,
+           state |> Control.put(%{control | grace_ref: grace}) |> Deadlines.cancel_idle()}
 
         {:error, _reason} ->
           expire(state, reason)
@@ -2357,33 +1240,24 @@ defmodule CrowdControl.Session do
   defp expire(state, reason) do
     Logger.warning("#{deadline_message(state, reason)}; destroying it")
     state = destroy_backend(state)
-    broadcast(state, {:timeout, reason})
+    History.broadcast(state, {:timeout, reason})
     {:stop, :normal, %{state | status: :error}}
   end
-
-  defp clear_grace(%{control: %{grace_ref: nil}} = state), do: state
-
-  defp clear_grace(%{control: control} = state) do
-    cancel_timer(control.grace_ref)
-    put_control(state, %{control | grace_ref: nil})
-  end
-
-  defp end_turn(state), do: put_control(state, Control.end_turn(state.control))
 
   # Teardown: every callback is cancelled and every waiter answered, so nothing
   # outlives the CLI it was talking to.
   defp shutdown_control(%{control: control} = state) do
-    Enum.each(control.tasks, fn {_key, task} -> stop_callback_task(task) end)
-    Enum.each(control.permission_timers, fn {_key, timer} -> cancel_timer(timer) end)
-    cancel_timer(control.grace_ref)
-    cancel_timer(control.idle_ref)
+    Enum.each(control.tasks, fn {_key, task} -> Callbacks.stop_callback_task(task) end)
+    Enum.each(control.permission_timers, fn {_key, timer} -> Deadlines.cancel_timer(timer) end)
+    Deadlines.cancel_timer(control.grace_ref)
+    Deadlines.cancel_timer(control.idle_ref)
 
     Enum.each(control.outbound, fn {_id, %{from: from, timer: timer}} ->
-      cancel_timer(timer)
+      Deadlines.cancel_timer(timer)
       if is_tuple(from), do: GenServer.reply(from, {:error, :closed})
     end)
 
-    put_control(state, %{
+    Control.put(state, %{
       control
       | pending: %{},
         outbound: %{},
@@ -2394,133 +1268,4 @@ defmodule CrowdControl.Session do
         reconciling: false
     })
   end
-
-  # --- Telemetry ---
-
-  defp meta(state), do: %{store_key: state.store_key, agent: state.agent, backend: state.backend}
-
-  defp session_started(state) do
-    now = System.monotonic_time()
-
-    Telemetry.execute(
-      [:crowd_control, :session, :start],
-      %{system_time: System.system_time(), monotonic_time: now},
-      meta(state)
-    )
-
-    %{state | started_at: now}
-  end
-
-  defp session_stopped(%{started_at: nil}, _reason), do: :ok
-
-  defp session_stopped(state, reason) do
-    now = System.monotonic_time()
-    measurements = %{duration: now - state.started_at, monotonic_time: now}
-
-    if clean_exit?(reason) do
-      Telemetry.execute(
-        [:crowd_control, :session, :stop],
-        measurements,
-        Map.merge(meta(state), %{status: state.status, exit_status: state.exit_status})
-      )
-    else
-      Telemetry.execute(
-        [:crowd_control, :session, :exception],
-        measurements,
-        Map.merge(meta(state), %{kind: :exit, reason: reason, stacktrace: []})
-      )
-    end
-  end
-
-  defp clean_exit?(reason) when reason in [:normal, :shutdown], do: true
-  defp clean_exit?({:shutdown, _detail}), do: true
-  defp clean_exit?(_reason), do: false
-
-  defp turn_started(state) do
-    now = System.monotonic_time()
-
-    Telemetry.execute(
-      [:crowd_control, :turn, :start],
-      %{system_time: System.system_time(), monotonic_time: now},
-      Map.put(meta(state), :turn, state.prompt_seq)
-    )
-
-    case state.turn_span do
-      nil -> %{state | turn_span: {now, 0}}
-      {started, queued} -> %{state | turn_span: {started, queued + 1}}
-    end
-  end
-
-  defp turn_stopped(state, {:result, subtype, map} = msg, turn_cost) do
-    case state.turn_span do
-      nil ->
-        state
-
-      {started, queued} ->
-        now = System.monotonic_time()
-
-        error_kind =
-          case Result.classify(msg) do
-            {:ok, _map} -> nil
-            {:error, %{kind: kind}} -> kind
-          end
-
-        # A result that answers several queued prompts closes all their spans.
-        turns = Map.get(map, "turns", [map["turn"]])
-
-        Telemetry.execute(
-          [:crowd_control, :turn, :stop],
-          %{duration: now - started, monotonic_time: now},
-          Map.merge(meta(state), %{
-            turn: map["turn"],
-            turns: turns,
-            cost_usd: map["session_cost_usd"],
-            turn_cost_usd: turn_cost,
-            usage: Result.usage(map),
-            subtype: subtype,
-            error_kind: error_kind
-          })
-        )
-
-        %{state | turn_span: next_span(now, queued, length(turns))}
-    end
-  end
-
-  defp next_span(now, queued, closed) when queued >= closed, do: {now, queued - closed}
-  defp next_span(_now, _queued, _closed), do: nil
-
-  # The audit trail for permission decisions: answers are written to stdin and
-  # never reach the capture, so this event is the only record of them.
-  defp decision_event(state, id, %{subtype: "can_use_tool", request: request}, reply, source) do
-    Telemetry.execute(
-      [:crowd_control, :control, :decision],
-      %{system_time: System.system_time()},
-      %{
-        store_key: state.store_key,
-        request_id: id,
-        tool_name: request["tool_name"],
-        behavior: Control.behavior(reply),
-        source: source
-      }
-    )
-  end
-
-  # A refused SDK tool call is a permission decision the CLI never saw.
-  defp decision_event(state, id, %{subtype: "mcp_message", request: request}, _reply, :gate) do
-    {tool, _arguments} = SdkMcp.tool_call(request["message"])
-
-    Telemetry.execute(
-      [:crowd_control, :control, :decision],
-      %{system_time: System.system_time()},
-      %{
-        store_key: state.store_key,
-        request_id: id,
-        tool_name: "mcp__#{request["server_name"]}__#{tool}",
-        behavior: :deny,
-        source: :gate
-      }
-    )
-  end
-
-  defp decision_event(_state, _id, _entry, _reply, _source), do: :ok
 end

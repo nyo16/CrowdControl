@@ -310,6 +310,45 @@ defmodule CrowdControl.SessionControlTest do
       :ok
     end
 
+    test "a split request keeps its line offset and replays after the turn history" do
+      ctl = start_supervised!({Mock, events: []})
+      {:ok, pid} = start(ctl, prompt: "one", can_use_tool: {__MODULE__, :defer, [me()]})
+
+      prefix = result_line(%{}) <> "\n"
+      <<head::binary-size(8), rest::binary>> = line(can_use_tool_frame("split"))
+      tail = ~s({"type":)
+      first = prefix <> head
+      second = rest <> tail
+      Mock.push_events(ctl, [{:stdout_data, first}, {:stdout_data, second}])
+
+      assert_receive {:asked, "split", request}, 2_000
+
+      TestHelpers.wait_until(fn ->
+        match?({:ok, [%{status: :deferred}]}, Session.pending_requests(pid))
+      end)
+
+      # The cursor counts the partial next line, but the request is keyed by
+      # its first byte, not by the chunk in which the callback was dispatched.
+      offset = byte_size(prefix)
+      delivered = byte_size(first) + byte_size(second)
+
+      assert {:ok,
+              %{
+                byte_offset: ^delivered,
+                buffer: ^tail,
+                control: %{pending: %{{"split", ^offset} => %{status: :deferred}}}
+              }} = Store.get(:sys.get_state(pid).store_key)
+
+      :ok = Session.subscribe(pid)
+      assert_received {:crowd_control, ^pid, first_message}
+      assert {:result, "success", %{"turn" => 1}} = first_message
+
+      assert_received {:crowd_control, ^pid,
+                       {:control_request, "split", "can_use_tool", ^request}}
+
+      TestHelpers.stop_session(pid)
+    end
+
     test "a persisted, unanswered request is re-surfaced exactly once, then answered" do
       ctl = start_supervised!({Mock, events: []})
 
