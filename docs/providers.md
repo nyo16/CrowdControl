@@ -19,8 +19,8 @@ For the layer above this one — `Session`, `Agent`, `Backend` — see
 [architecture.md](architecture.md). For what the sandbox looks like from the
 inside, see [sandboxes.md](sandboxes.md). For the threat model, egress posture and
 NetworkPolicy stance, [SECURITY.md](../SECURITY.md) is the authority; this
-document links to it rather than paraphrasing it. For options tables and
-quick-start, see the [README](../README.md).
+document links to it rather than paraphrasing it. See the
+[provider options](backends.md#sandbox-providers) and [quick start](../README.md).
 
 ## The same transport on three substrates
 

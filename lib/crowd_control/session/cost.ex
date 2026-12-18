@@ -3,11 +3,10 @@ defmodule CrowdControl.Session.Cost do
   # Normalize before retention/broadcast. A collector can attach after earlier
   # results were evicted and still know the spend without replaying every turn.
   # Only the resolved adapter decides the mode, never a field in sandbox output.
-  alias CrowdControl.Result
+  alias CrowdControl.{Result, Store}
 
-  @type t :: %{total: number(), turn: non_neg_integer(), peak: number()}
-
-  @spec record(t() | nil, :cumulative | :per_turn, map()) :: {t() | nil, map(), number() | nil}
+  @spec record(Store.cost() | nil, :cumulative | :per_turn, map()) ::
+          {Store.cost() | nil, map(), number() | nil}
   def record(previous, mode, map) do
     case Result.cost_usd(map) do
       usd when is_number(usd) and usd >= 0 ->

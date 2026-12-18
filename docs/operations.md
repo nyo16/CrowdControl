@@ -4,8 +4,8 @@ This is the layer that has to be right when nobody is watching: what gets writte
 down, what reconciles a node restart against reality, what keeps a credential out
 of a log line, and what to page on.
 
-Nothing here is about running a session — the [README](../README.md) covers usage
-and every option table. This document covers the parts of the system that outlive
+For usage, see [Sessions](sessions.md), [Agents and authentication](agents.md)
+and [Backend and provider options](backends.md). This guide covers the parts that outlive
 a session: `CrowdControl.Store`, `CrowdControl.Reaper`,
 `CrowdControl.LogRedactor`, and the supervision order that makes them work in that
 order. For the layers being operated, see [architecture.md](architecture.md),

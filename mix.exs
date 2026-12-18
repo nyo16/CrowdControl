@@ -100,10 +100,16 @@ defmodule CrowdControl.MixProject do
       source_ref: "v#{@version}",
       extras: [
         "README.md",
+        "docs/agents.md",
+        "docs/sessions.md",
+        "docs/backends.md",
+        "docs/docker.md",
         "docs/architecture.md",
+        "docs/diagrams.md",
         "docs/sandboxes.md",
         "docs/providers.md",
         "docs/operations.md",
+        "docs/compatibility.md",
         "CHANGELOG.md",
         "SECURITY.md",
         "CONTRIBUTING.md"
