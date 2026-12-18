@@ -4,8 +4,9 @@ CrowdControl runs untrusted, model-driven CLI processes and reports what they sa
 four disjoint concerns, and the whole design is about keeping those four ignorant of each other. This
 document explains where the seams are and what each side is forbidden from knowing.
 
-It is the *how and why it is built this way* layer. For usage, option tables and quick starts, see
-[README.md](../README.md). For the threat model, hardening posture, egress rules and the
+For a quick start, see the [README](../README.md). For usage and option tables, see
+[Sessions](sessions.md), [Agents](agents.md) and [Backend and provider options](backends.md).
+For the threat model, hardening posture, egress rules and the
 NetworkPolicy story, [SECURITY.md](../SECURITY.md) is the authority and is not repeated here. The
 other three pages of this layer go one level deeper: [sandboxes.md](sandboxes.md) for how bytes
 actually move inside a sandbox, [providers.md](providers.md) for each shipped provider's internals,
@@ -130,8 +131,9 @@ config that is no longer in scope.
 ### `CrowdControl.Backend` — the byte transport
 
 Nine required callbacks: `provision/1`, `exec/4`, `start_reader/3`, `write/2`, `await_exit/2`,
-`alive?/1`, `destroy/1`, `list_live/1`, `reattach/2`. Three more are optional and declared as such:
-`push_workspace/2`, `pull_artifacts/2`, `scrub/1`.
+`alive?/1`, `destroy/1`, `list_live/1`, `reattach/2`. Optional callbacks cover recovery
+(`reattachable?/0`, `list_inventory/1`, `scrub/1`, `age_ms/1`, `sweep_orphans/1`),
+reader backpressure (`reader_acks?/0`) and file transfer (`push_workspace/2`, `pull_artifacts/2`).
 
 Two things are deliberately **not** callbacks, and the module doc argues both:
 
@@ -140,9 +142,9 @@ Two things are deliberately **not** callbacks, and the module doc argues both:
   receives the session pid and becomes responsible for delivering to it, by whatever means. The
   contract on that inversion is three clauses — deliver output as
   `GenServer.cast(session_pid, {:stdout_data, binary})`, deliver end-of-stream as
-  `GenServer.cast(session_pid, :eof)` exactly once *and also on transport error*, and return a pid
-  linked to the caller so that a dead reader takes the session down rather than leaving it silently
-  deaf.
+  `GenServer.cast(session_pid, :eof)` exactly once on completion, and return a pid
+  linked to the caller. A terminal error can use `{:reader_error, reason}` instead.
+  On a recoverable disconnect, `{:reader_disconnected, reason}` preserves the sandbox for reattachment.
 - **`kill/2`.** `:sigterm`/`:sigkill` is POSIX vocabulary a remote sandbox does not have. `destroy/1`
   is the only teardown primitive, and a backend that does have signals (`Local`) implements its own
   escalation behind it.
@@ -161,7 +163,8 @@ sole places a request is built, for exactly this reason.
 
 ### `CrowdControl.Provider` — the infrastructure lifecycle
 
-`acquire/1`, `reconnect/1`, `release/1`, `list_live/1`, plus optional `age_ms/1` and `scrub/1`. A
+`acquire/1`, `reconnect/1`, `release/1`, `list_live/1`, plus optional `age_ms/1`,
+`scrub/1`, `list_inventory/1` and `disconnect/1`. A
 provider sits *under* `Backend.Sandboxd` and owns **where** the sandbox lives; the backend owns **how
 bytes move**. Three ship: `Provider.Docker` (one container), `Provider.Compose` (a per-session stack
 with sidecars), `Provider.Gce` (one spot VM reached over an in-memory ed25519 SSH tunnel).
@@ -240,7 +243,7 @@ Five details in that flow are load-bearing.
 
 **The cursor advances in one clause.** `byte_offset` counts every byte the reader has delivered;
 `buffer` is the partial line among them that has not been consumed yet. They are updated together in
-the same map update in `handle_cast({:stdout_data, _}, _)`, because reattach reads from the offset and
+the same map update in `Session.Output.consume/2`, because reattach reads from the offset and
 *prepends* the buffer — a guarantee that only holds if the two can never disagree.
 
 **`{:result, subtype, map}` is stamped with the turn.** `subscribe/1` replays accumulated history, so
@@ -262,7 +265,7 @@ right turn, and `Session.rewind_files/3` can name any turn's prompt to the CLI.
 
 **A result ends a turn, not the process.** `omp --mode rpc` and `claude --input-format stream-json`
 both keep reading stdin after emitting a result, so `send_prompt/2` on a `:completed` session moves it
-back to `:running`. Only `exited: true`, set on `:eof`, is really terminal.
+back to `:running` while the subprocess is alive. Once the reader reports `:eof`, no further prompts are accepted.
 
 **Backend teardown runs before the `{:exit, _}` broadcast.** A remote teardown
 failure still needs reconciliation; an exit notification isn't a provider inventory.
@@ -529,7 +532,8 @@ rule above, and it is visible where it happens rather than hidden inside `safe/2
 ## Choosing a backend
 
 The trade is between what the image must contain and how much code a new substrate costs. Option
-names, defaults and hardening flags are in [README.md](../README.md); the transport mechanics are in
+names, defaults and hardening flags are in [Backend and provider options](backends.md);
+the transport mechanics are in
 [sandboxes.md](sandboxes.md); each provider's internals are in [providers.md](providers.md); the
 security posture is in [SECURITY.md](../SECURITY.md).
 

@@ -54,9 +54,11 @@ Out of scope:
 
 ## Hardening Notes
 
-See [`README.md`](README.md) and [`CHANGELOG.md`](CHANGELOG.md) for the
-current hardening measures, including credential transport outside argv,
-non-root Docker users, dropped Linux capabilities and read-only root filesystems.
+See [Authentication](docs/agents.md#authentication) for credential transport
+outside argv, [Running CrowdControl in Docker](docs/docker.md) for non-root
+users, dropped Linux capabilities and read-only root filesystems, and
+[Backend and provider options](docs/backends.md) for per-session hardening.
+Changes are recorded in the [changelog](CHANGELOG.md).
 
 ## Local subprocess environment
 

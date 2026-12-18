@@ -94,6 +94,9 @@ defmodule CrowdControl.Store do
           optional(atom()) => term()
         }
 
+  @typedoc "Checkpointed session spend in USD, current turn and that turn's highest reported cost."
+  @type cost :: %{total: number(), turn: non_neg_integer(), peak: number()}
+
   @typedoc """
   The control-protocol state a reattached session resumes from.
 
@@ -115,7 +118,7 @@ defmodule CrowdControl.Store do
           required(:turn_deadline_at) => integer() | nil,
           required(:paused_remaining_ms) => non_neg_integer() | nil,
           optional(:gate) => map(),
-          optional(:cost) => CrowdControl.Session.Cost.t() | nil,
+          optional(:cost) => cost() | nil,
           optional(:turns) => %{prompt_seq: non_neg_integer(), attributed: non_neg_integer()}
         }
 

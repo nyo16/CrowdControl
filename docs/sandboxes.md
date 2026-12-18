@@ -9,7 +9,7 @@ there to prevent.
 Layer boundaries and the backend/provider distinction are in [architecture.md](architecture.md); what
 each shipped provider does to *create* a sandbox is in [providers.md](providers.md), and running the
 result is [operations.md](operations.md). Options, defaults and hardening flags are in
-[README.md](../README.md). The threat model, the egress posture and what is and is not an isolation
+[Backend and provider options](backends.md). The threat model, the egress posture and what is and is not an isolation
 boundary are in [SECURITY.md](../SECURITY.md) — this document does not restate them.
 
 ## Why a FIFO and a `tee` file at all
@@ -570,4 +570,4 @@ server allows only the `Host` the preset passes it in `MCP_ALLOWED_HOSTS`, `<nam
 - [operations.md](operations.md) — configuring the store and the reaper, and what to watch.
 - [SECURITY.md](../SECURITY.md) — the threat model, the hardening posture, egress, and what is and is
   not an isolation boundary.
-- [README.md](../README.md) — every option, default and hardening flag, per backend and per provider.
+- [Backend and provider options](backends.md) — defaults and hardening flags for each backend and provider.
