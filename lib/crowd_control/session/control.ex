@@ -3,7 +3,8 @@ defmodule CrowdControl.Session.Control do
   # The control-protocol half of CrowdControl.Session's state, plus the pure
   # functions over it: option validation, the pending-request map, decision
   # shapes, and the form persisted to CrowdControl.Store. Everything with a side
-  # effect (writes, timers, tasks, broadcasts) stays in Session.
+  # effect (writes, timers, tasks, broadcasts) runs in the session process
+  # or its supervised callback tasks.
   #
   # `pending` is keyed `{request_id, byte_offset}`: the CLI promises request ids
   # unique only among its in-flight requests, and the offset of the line that
@@ -545,6 +546,24 @@ defmodule CrowdControl.Session.Control do
   @spec end_turn(t()) :: t()
   def end_turn(%__MODULE__{approvals: []} = control), do: control
   def end_turn(%__MODULE__{} = control), do: %{control | approvals: []}
+
+  # --- session state and frame encoding ---
+
+  def put(state, control), do: %{state | control: control}
+
+  # The adapters encode with `JSON.encode!/1`, which raises on a term JSON has
+  # no form for; every frame built from caller data goes through here instead.
+  def encode_frame(state, message) do
+    {:ok, state.agent.encode_control(message, state.agent_opts)}
+  rescue
+    _ in [
+      Elixir.Protocol.UndefinedError,
+      ArgumentError,
+      FunctionClauseError,
+      ErlangError
+    ] ->
+      :error
+  end
 
   # --- persistence ---
 
