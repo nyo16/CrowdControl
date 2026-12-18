@@ -1027,6 +1027,8 @@ defmodule CrowdControl.Backend.Kubernetes.API do
 
   @doc """
   Start a long-lived `Kubereq.PodExec` delivering frames to `into`.
+  Pass `:frame_ref` to receive `{ref, frame}` and distinguish late frames
+  from an earlier channel. The owner still monitors `into` itself.
 
   The channel is **not** linked to the caller. Two `kubereq` 0.4.4 hazards make
   that the only safe contract, and both are handled here and nowhere else:
@@ -1063,7 +1065,7 @@ defmodule CrowdControl.Backend.Kubernetes.API do
         req: exec_client(config),
         namespace: namespace(config),
         name: pod_name,
-        into: into
+        into: if(opts[:frame_ref], do: {into, opts[:frame_ref]}, else: into)
       ] ++ exec_params(command, opts)
 
     caller = self()

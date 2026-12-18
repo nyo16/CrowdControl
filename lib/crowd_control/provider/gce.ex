@@ -48,11 +48,10 @@ defmodule CrowdControl.Provider.Gce do
 
   This is the highest-stakes failure in the provider, so it is defended twice:
 
-    * **Every** failure on the acquire path destroys the instance before
-      returning, including a failed `instances.insert` — whose failure modes
-      include an operation poll that timed out *after* the VM was created. The
-      instance name is derived from the session key before the insert, so the
-      rollback can always name the VM.
+    * A failure after creation rolls back the VM. If the insert outcome is
+      uncertain (for example, the operation poll timed out), the provider first
+      verifies this attempt's unique marker on the instance. An existing VM
+      with the same name does not belong to this attempt.
     * `scheduling.maxRunDuration` plus spot's `instanceTerminationAction: DELETE`
       is a **server-side** backstop that needs no BEAM. If this node dies
       mid-`acquire/1`, nothing local knows the VM exists and
@@ -204,6 +203,7 @@ defmodule CrowdControl.Provider.Gce do
   @agent_value "sandboxd"
 
   @owner_metadata_key "cc-owner"
+  @attempt_metadata_key "cc-acquire-id"
 
   @default_agent_port 8080
   # ~6x the measured 31.1s, sized for a bootstrap script that installs a CLI
@@ -268,8 +268,9 @@ defmodule CrowdControl.Provider.Gce do
          {:ok, name} <- instance_name(session_key),
          {:ok, config} <- API.config(opts),
          handle = handle(opts, session_key, name, config),
-         {:ok, spec} <- instance_spec(handle) do
-      start(handle, config, spec)
+         attempt = Store.new_key(),
+         {:ok, spec} <- instance_spec(handle, attempt) do
+      start(handle, config, spec, attempt)
     end
   end
 
@@ -291,20 +292,28 @@ defmodule CrowdControl.Provider.Gce do
   # `tunnel: nil` and the rollback would leave an authenticated SSH connection
   # holding a local listener open. Each step hands the *updated* handle to the
   # next, and rollback is called from the scope that knows what exists.
-  defp start(handle, config, spec) do
+  defp start(handle, config, spec, attempt) do
     case phase(handle, :insert, fn ->
            API.insert_and_wait(config, spec, timeout: insert_timeout(handle), zone: handle.zone)
          end) do
       {:ok, instance} ->
         await_running(handle, config, instance)
 
-      # Rolled back even though the insert reported failure: `insert_and_wait`
-      # also fails when the *operation poll* timed out, and that happens with a
-      # VM already created and billing. A delete of something that never
-      # existed is a 404, i.e. success, so this is safe on every insert failure
-      # — worth one extra API call on a path that is already failing.
-      {:error, reason} ->
-        rollback(handle, config, reason)
+      # An accepted insert can still time out polling its operation. Matching
+      # the session or owner is not enough: those survive a duplicate acquire.
+      {:error, {:gce, failure}} = error ->
+        if ambiguous_insert?(failure), do: reconcile_insert(handle, config, attempt)
+        error
+    end
+  end
+
+  defp ambiguous_insert?({:http_status, status, _}), do: status >= 500
+  defp ambiguous_insert?({kind, _}), do: kind in [:transport, :operation_timeout]
+
+  defp reconcile_insert(handle, config, attempt) do
+    case API.get_instance(config, handle.instance_name, zone: handle.zone) do
+      {:ok, %{metadata: %{@attempt_metadata_key => ^attempt}}} -> destroy(handle, config)
+      _ -> :ok
     end
   end
 
@@ -434,7 +443,7 @@ defmodule CrowdControl.Provider.Gce do
 
   # --- spec ---
 
-  defp instance_spec(handle) do
+  defp instance_spec(handle, attempt) do
     with {:ok, startup_script} <- Startup.render(handle.config),
          {:ok, max_run_duration} <- max_run_duration(handle.config) do
       handle.config
@@ -446,7 +455,7 @@ defmodule CrowdControl.Provider.Gce do
         external_ip: external_ip?(handle.config),
         max_run_duration: max_run_duration,
         startup_script: startup_script,
-        metadata: metadata(handle),
+        metadata: Map.put(metadata(handle), @attempt_metadata_key, attempt),
         labels: labels(handle)
       )
       |> API.instance_spec()
@@ -559,6 +568,7 @@ defmodule CrowdControl.Provider.Gce do
     handle = %{handle | tunnel: nil}
 
     with {:ok, config} <- API.config(handle.config),
+         :ok <- verify_target(handle, config),
          {:ok, instance} <- API.get_instance(config, handle.instance_name, zone: handle.zone),
          {:ok, host} <- host(handle, instance),
          deadline = System.monotonic_time(:millisecond) + ready_timeout(handle),
@@ -578,6 +588,19 @@ defmodule CrowdControl.Provider.Gce do
           Tunnel.close(conn)
           {:error, health_reason(reconnected, reason)}
       end
+    end
+  end
+
+  # A direct reconnect may rebuild a client from today's application config.
+  # The zone comes from the handle; the project and endpoint come from the client.
+  defp verify_target(handle, config) do
+    saved = Map.get(handle, :api_endpoint_id)
+
+    if handle.project == API.project(config) and
+         (is_nil(saved) or saved == :crypto.hash(:sha256, config.base_url)) do
+      :ok
+    else
+      {:error, {:gce, :target_mismatch}}
     end
   end
 
@@ -602,6 +625,9 @@ defmodule CrowdControl.Provider.Gce do
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
   end
 
+  @impl true
+  def disconnect(%__MODULE__{} = handle), do: Tunnel.close(handle.tunnel)
+
   # --- release ---
 
   @impl true
@@ -616,15 +642,9 @@ defmodule CrowdControl.Provider.Gce do
         destroy(handle, config)
 
       {:error, reason} ->
-        # Teardown cannot fail loudly: CrowdControl.Session calls release/1 from
-        # several paths that must all complete. A VM that outlives us is bounded
-        # by maxRunDuration rather than permanent, which is exactly what that
-        # backstop is for.
         Tunnel.close(handle.tunnel)
-
-        Logger.warning("sandboxd GCE release could not build a client config: #{inspect(reason)}")
-
-        :ok
+        Logger.warning("sandboxd GCE release could not build a client config")
+        {:error, reason}
     end
   end
 
@@ -642,11 +662,8 @@ defmodule CrowdControl.Provider.Gce do
         :ok
 
       {:error, reason} ->
-        Logger.warning(
-          "sandboxd GCE instance destroy failed for #{handle.instance_name}: #{inspect(reason)}"
-        )
-
-        :ok
+        Logger.warning("sandboxd GCE instance destroy failed for #{handle.instance_name}")
+        {:error, reason}
     end
   end
 

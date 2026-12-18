@@ -12,15 +12,25 @@ defmodule CrowdControl.Reaper do
 
   | live? | stored? | action |
   |---|---|---|
-  | yes | yes | reattach unless a session on this node already owns the key |
+  | yes | yes | reattach unless the record is marked for cleanup or the key is held locally |
   | yes | no  | **orphan** — `destroy/1` it unless the key is held locally or within grace |
-  | no  | yes | stale record — unless the key is held locally, attempt destroy, then delete the record |
+  | no  | yes | stale record — unless the key is held locally, attempt cleanup |
+
+  A cleanup record is never reattached. Retry teardown against a verified
+  inventory whether the sandbox is still live or not. Delete the record only
+  after `destroy/1` succeeds; a partial teardown may have removed the sandbox
+  but left other resources behind.
 
   A stale record is pruned only when `c:CrowdControl.Backend.list_inventory/1`
   positively attributes it to the listed target. Legacy records without enough
   target identity and custom backends without the callback are not pruned.
   A key reported by multiple sandboxes is left untouched, not arbitrarily
   attached or destroyed.
+
+  Only records present **before** discovery can be stale. Before destroying
+  a sandbox the reaper claims its key in the same registry as a session and
+  checks the store again. It skips a stale candidate whose record changed
+  and an orphan that now has a record for this backend and owner.
 
   Runs once at boot and then every `:sweep_interval` (default 5 minutes).
 
@@ -84,10 +94,11 @@ defmodule CrowdControl.Reaper do
 
   require Logger
 
-  alias CrowdControl.{Backend, Session, Store}
+  alias CrowdControl.{Backend, Cleanup, Session, Store}
 
   @default_sweep_interval :timer.minutes(5)
   @default_grace_ms 60_000
+  @empty_counts %{reattached: 0, destroyed: 0, pruned: 0, failed: 0, skipped: 0, swept: 0}
 
   # --- Public API ---
 
@@ -99,6 +110,9 @@ defmodule CrowdControl.Reaper do
 
   @doc """
   Run a reconciliation sweep now and return what it did.
+
+  `:destroyed` and `:pruned` count completed orphan and recorded cleanups,
+  respectively. `:failed` counts unsuccessful teardown attempts.
 
   Synchronous; mainly for tests and operational pokes. The default
   `timeout` is `:infinity` because a sweep runs every orphan's `destroy/1`
@@ -113,6 +127,7 @@ defmodule CrowdControl.Reaper do
           reattached: non_neg_integer(),
           destroyed: non_neg_integer(),
           pruned: non_neg_integer(),
+          failed: non_neg_integer(),
           skipped: non_neg_integer(),
           swept: non_neg_integer()
         }
@@ -138,11 +153,10 @@ defmodule CrowdControl.Reaper do
     # cannot block application startup. Disable with `sweep_on_boot: false` when
     # you want to drive sweeps yourself (tests do).
     if state.backends != [] and Keyword.get(config, :sweep_on_boot, true) do
-      send(self(), :sweep)
+      {:ok, state, {:continue, :sweep}}
+    else
+      {:ok, schedule(state)}
     end
-
-    schedule(state)
-    {:ok, state}
   end
 
   @impl true
@@ -151,18 +165,25 @@ defmodule CrowdControl.Reaper do
   end
 
   @impl true
-  def handle_info(:sweep, state) do
-    if state.backends != [], do: reconcile(state)
-    schedule(state)
-    {:noreply, state}
+  def handle_continue(:sweep, state) do
+    reconcile(state)
+    {:noreply, schedule(state)}
   end
+
+  @impl true
+  def handle_info({:timeout, ref, :sweep}, %{timer: ref} = state),
+    do: {:noreply, state, {:continue, :sweep}}
 
   def handle_info(_message, state), do: {:noreply, state}
 
   # --- Reconciliation ---
 
+  defp reconcile(%{backends: []}), do: @empty_counts
+
   defp reconcile(state) do
-    empty = %{reattached: 0, destroyed: 0, pruned: 0, skipped: 0, swept: 0}
+    # A session can provision, checkpoint and crash while a listing is in
+    # flight. Its absence from that listing says nothing about its sandbox.
+    snapshot = Enum.group_by(Store.all(), &{&1.backend, &1.owner})
 
     state.backends
     |> Enum.map(&normalize_backend/1)
@@ -171,22 +192,42 @@ defmodule CrowdControl.Reaper do
       fn {module, config} -> {module, config[:owner] || Store.owner_id()} end,
       &elem(&1, 1)
     )
-    |> Enum.reduce(empty, fn {{module, owner}, configs}, acc ->
-      {listings, acc} =
-        Enum.reduce(configs, {[], acc}, fn config, result ->
-          discover(module, Keyword.put(config, :owner, owner), result)
-        end)
+    |> Enum.reduce(@empty_counts, fn {scope, configs}, counts ->
+      reconcile_scope(state, scope, configs, Map.get(snapshot, scope, []), counts)
+    end)
+  end
 
-      # A key may be duplicated within a listing or across configured targets.
-      # See every successful listing before making an irreversible decision.
-      seen = Enum.reduce(listings, %{}, &index_live_keys/2)
-
-      complete? = length(listings) == length(configs)
-
-      Enum.reduce(listings, acc, fn {config, live, match}, counts ->
-        result = do_reconcile(state, module, owner, {match, complete?}, live, seen)
-        merge(counts, Map.put(result, :swept, sweep_orphans(module, config)))
+  defp reconcile_scope(state, {module, owner}, configs, records, counts) do
+    {listings, counts} =
+      Enum.reduce(configs, {[], counts}, fn config, result ->
+        discover(module, Keyword.put(config, :owner, owner), result)
       end)
+
+    # A key may be duplicated within a listing or across configured targets.
+    # See every successful listing before making an irreversible decision.
+    seen = Enum.reduce(listings, %{}, &index_live_keys/2)
+    complete? = length(listings) == length(configs)
+    stored_keys = MapSet.new(records, & &1.key)
+    unattached = Enum.reject(records, &Session.attached?(&1.key))
+
+    Enum.reduce(listings, counts, fn {config, live, matcher}, acc ->
+      match = {matcher, complete?}
+      live_by_key = live_by_key(live, seen, owner)
+      reattached = reattach_all(state, match, unattached, live_by_key)
+
+      {destroyed, orphan_failures} =
+        destroy_orphans(state, {module, owner, match}, live_by_key, stored_keys)
+
+      {pruned, record_failures} = prune_stale(module, match, unattached, seen, live_by_key)
+
+      %{
+        acc
+        | reattached: acc.reattached + reattached,
+          destroyed: acc.destroyed + destroyed,
+          pruned: acc.pruned + pruned,
+          failed: acc.failed + orphan_failures + record_failures,
+          swept: acc.swept + sweep_orphans(module, config)
+      }
     end)
   end
 
@@ -213,24 +254,12 @@ defmodule CrowdControl.Reaper do
     end
   end
 
-  defp do_reconcile(state, module, owner, match, live, seen) do
-    records = records_for(module, owner)
-
-    live_by_key =
-      for handle <- live,
-          key = session_key(handle),
-          is_binary(key) and seen[key] == :unique and owned_by?(handle, owner, key),
-          into: %{},
-          do: {key, handle}
-
-    stored_keys = MapSet.new(records, & &1.key)
-
-    unattached = Enum.reject(records, &Session.attached?(&1.key))
-    reattached = reattach_all(state, match, unattached, live_by_key)
-    destroyed = destroy_orphans(state, module, live_by_key, stored_keys)
-    pruned = prune_stale(module, match, unattached, seen)
-
-    %{reattached: reattached, destroyed: destroyed, pruned: pruned, skipped: 0}
+  defp live_by_key(live, seen, owner) do
+    for handle <- live,
+        key = session_key(handle),
+        is_binary(key) and seen[key] == :unique and owned_by?(handle, owner, key),
+        into: %{},
+        do: {key, handle}
   end
 
   # See "Objects beside the sandbox". Runs after the reconciliation above, so
@@ -265,48 +294,78 @@ defmodule CrowdControl.Reaper do
   defp reattach_all(%{reattach?: false}, _match, _records, _live), do: 0
 
   defp reattach_all(state, match, records, live_by_key) do
-    records
-    |> Enum.filter(fn record ->
-      Map.has_key?(live_by_key, record.key) and recovery_handle(match, record) != :skip
-    end)
-    |> Enum.count(fn record ->
-      # Discovery supplies the current handle; the child reads the cursor from
-      # the store after it has claimed the key. Its start cannot provision.
-      recovery = {:recover, record.key, Map.fetch!(live_by_key, record.key)}
+    Enum.count(records, fn record ->
+      case Map.fetch(live_by_key, record.key) do
+        {:ok, handle} ->
+          not Map.get(record, :cleanup_pending, false) and
+            recovery_handle(match, record) != :skip and current_target?(record) and
+            reattach(state.supervisor, record.key, handle)
 
-      case DynamicSupervisor.start_child(state.supervisor, {Session, recovery}) do
-        {:ok, _pid} ->
-          Logger.info("Reaper: reattached session #{record.key}")
-          true
-
-        {:error, {:already_started, _pid}} ->
-          false
-
-        :ignore ->
-          false
-
-        {:error, reason} ->
-          Logger.warning("Reaper: failed to reattach #{record.key}: #{inspect(reason)}")
+        :error ->
           false
       end
     end)
   end
 
+  # A newer cursor is fine, but the snapshot's matcher cannot authorize a
+  # replacement target. The child reads the latest cursor after claiming the key.
+  defp current_target?(%{key: key, backend: backend, owner: owner, handle: handle}) do
+    match?({:ok, %{backend: ^backend, owner: ^owner, handle: ^handle}}, Store.get(key))
+  end
+
+  defp reattach(supervisor, key, handle) do
+    case DynamicSupervisor.start_child(supervisor, {Session, {:recover, key, handle}}) do
+      {:ok, _pid} ->
+        Logger.info("Reaper: reattached session #{key}")
+        true
+
+      {:error, {:already_started, _pid}} ->
+        false
+
+      :ignore ->
+        false
+
+      {:error, reason} ->
+        Logger.warning("Reaper: failed to reattach #{key}: #{inspect(reason)}")
+        false
+    end
+  end
+
   # live + not stored -> orphan
-  defp destroy_orphans(state, module, live_by_key, stored_keys) do
+  defp destroy_orphans(state, {module, owner, match}, live_by_key, stored_keys) do
     live_by_key
     |> Enum.filter(fn {key, _handle} ->
       not MapSet.member?(stored_keys, key) and not Session.attached?(key)
     end)
-    |> Enum.count(fn {key, handle} ->
+    |> count_cleanups(fn {key, handle} ->
       if within_grace?(module, handle, state.grace_ms) do
         Logger.debug("Reaper: #{inspect(key)} is inside the grace window; leaving it alone")
-        false
+        :skip
       else
-        Logger.info("Reaper: destroying orphaned sandbox #{inspect(key)}")
-        module.destroy(handle)
-        true
+        cleanup_orphan(module, owner, match, key, handle)
       end
+    end)
+  end
+
+  defp cleanup_orphan(module, owner, match, key, handle) do
+    claimed_cleanup(key, fn
+      :error ->
+        # A partial delete can make even an orphan invisible to list_live.
+        # Only store a handle the inventory can match again after a restart.
+        record = Cleanup.record(module, handle, key, owner)
+
+        case recovery_handle(match, record) do
+          {:ok, _} -> Cleanup.retry(record, handle)
+          :live_only -> Cleanup.destroy(module, handle, key)
+          :skip -> :skip
+        end
+
+      {:ok, %{owner: ^owner, backend: ^module}} ->
+        :skip
+
+      {:ok, _foreign} ->
+        # This inventory's orphan cannot replace another owner's record.
+        Cleanup.destroy(module, handle, key)
     end)
   end
 
@@ -370,38 +429,68 @@ defmodule CrowdControl.Reaper do
   # It cannot destroy a *starting* sandbox either, which is the race the reap
   # grace window exists for: a record only exists after `provision/1` returned,
   # and `provision/1` does not return until the sandbox is running.
-  defp prune_stale(module, match, records, seen) do
+  defp prune_stale(module, match, records, seen, live_by_key) do
     records
-    |> Enum.reject(&Map.has_key?(seen, &1.key))
-    |> Enum.count(&prune_record(module, match, &1))
+    |> Enum.filter(fn record ->
+      not Map.has_key?(seen, record.key) or
+        (Map.get(record, :cleanup_pending, false) and Map.has_key?(live_by_key, record.key))
+    end)
+    |> count_cleanups(&prune_record(module, match, &1))
   end
 
   defp prune_record(module, match, record) do
     case recovery_handle(match, record) do
       {:ok, handle} ->
-        Logger.info("Reaper: pruning stale record #{record.key} and destroying its sandbox")
-        _ = Backend.safe(fn -> module.destroy(handle) end, :ok)
-        Store.delete(record.key)
-        true
+        claimed_cleanup(record.key, fn
+          {:ok, ^record} ->
+            Logger.info("Reaper: retrying cleanup for #{inspect(module)} sandbox #{record.key}")
+            Cleanup.retry(record, handle)
+
+          _ ->
+            :skip
+        end)
 
       _ ->
-        false
+        :skip
     end
+  end
+
+  # Never replace an advancing checkpoint with cleanup intent. A concurrent
+  # attachment must either win the key or see the cleanup-only record.
+  defp claimed_cleanup(key, fun) do
+    case Registry.register(CrowdControl.SessionRegistry, key, nil) do
+      {:ok, _} ->
+        try do
+          fun.(Store.get(key))
+        after
+          Registry.unregister(CrowdControl.SessionRegistry, key)
+        end
+
+      {:error, {:already_registered, _}} ->
+        :skip
+    end
+  end
+
+  defp count_cleanups(items, cleanup) do
+    Enum.reduce(items, {0, 0}, fn item, {done, failed} = counts ->
+      case cleanup.(item) do
+        :ok -> {done + 1, failed}
+        {:error, _} -> {done, failed + 1}
+        :skip -> counts
+      end
+    end)
   end
 
   # --- Helpers ---
 
   defp recovery_handle({match, complete?}, record) do
-    key = session_key(record.handle)
-
-    if (is_nil(key) or key == record.key) and owned_by?(record.handle, record.owner, record.key) do
-      case Backend.safe(fn -> match.(record.handle) end, :skip) do
-        {:ok, _} = proven -> proven
-        :live_only when complete? -> :live_only
-        _ -> :skip
-      end
+    with true <- same_identity?(record.handle, record),
+         {:ok, handle} <- Backend.safe(fn -> match.(record.handle) end, :skip),
+         true <- same_identity?(handle, record) do
+      {:ok, handle}
     else
-      :skip
+      :live_only when complete? -> :live_only
+      _ -> :skip
     end
   rescue
     # An older handle that a callback cannot interpret is not proof of
@@ -409,9 +498,10 @@ defmodule CrowdControl.Reaper do
     _ -> :skip
   end
 
-  defp records_for(module, owner) do
-    Enum.filter(Store.all(), &(&1.backend == module and &1.owner == owner))
-  end
+  defp same_identity?(%{session_key: key}, record) when not is_nil(key) and key != record.key,
+    do: false
+
+  defp same_identity?(handle, record), do: owned_by?(handle, record.owner, record.key)
 
   defp session_key(handle) do
     case handle do
@@ -433,13 +523,10 @@ defmodule CrowdControl.Reaper do
 
   defp configured, do: Application.get_env(:crowd_control, :reaper, [])
 
-  defp schedule(%{sweep_interval: interval}) when is_integer(interval) and interval > 0 do
-    Process.send_after(self(), :sweep, interval)
+  defp schedule(%{backends: [_ | _], sweep_interval: interval} = state)
+       when is_integer(interval) and interval > 0 do
+    Map.put(state, :timer, :erlang.start_timer(interval, self(), :sweep))
   end
 
-  defp schedule(_state), do: :ok
-
-  defp merge(a, b) do
-    Map.new(a, fn {k, v} -> {k, v + Map.fetch!(b, k)} end)
-  end
+  defp schedule(state), do: state
 end

@@ -94,6 +94,7 @@ defmodule CrowdControl.Backend.Mock do
 
   # --- Backend callbacks ---
 
+  @impl true
   @doc false
   def reattachable?, do: true
 
@@ -176,8 +177,9 @@ defmodule CrowdControl.Backend.Mock do
       ms -> Process.sleep(ms)
     end
 
-    Agent.update(ctl, &%{&1 | destroyed: [id | &1.destroyed]})
-    :ok
+    with :ok <- check_fail(ctl, :destroy) do
+      Agent.update(ctl, &%{&1 | destroyed: [id | &1.destroyed]})
+    end
   end
 
   @impl true
@@ -189,10 +191,7 @@ defmodule CrowdControl.Backend.Mock do
       ctl ->
         record(ctl, :list_live)
 
-        case Agent.get(ctl, & &1.fail)[:list_live] do
-          nil -> {:ok, Agent.get(ctl, & &1.live)}
-          reason -> {:error, reason}
-        end
+        with :ok <- check_fail(ctl, :list_live), do: {:ok, Agent.get(ctl, & &1.live)}
     end
   end
 

@@ -902,25 +902,26 @@ defmodule CrowdControl.Provider.ComposeUnitTest do
       {:ok, requests} = with_recorder(handle, routes, fn handle -> Compose.release(handle) end)
 
       # Already gone is the desired end state, and nothing is retried for it:
-      # two containers, three networks, one named volume, one pass.
+      # two containers, two networks (no egress), one named volume, one pass.
       assert paths(requests, :delete) == [
                "/containers/ctr-sandbox",
                "/containers/ctr-forwarder",
                "/networks/#{@project}-sbx",
                "/networks/#{@project}-pub",
-               "/networks/#{@project}-egress",
                "/volumes/#{@project}-workspace"
              ]
     end
 
-    test "a partial teardown is retried, then gives up returning :ok" do
+    test "a partial teardown reports failure after exhausting local retries" do
       {handle, _endpoint, _requests} = acquire!([])
       routes = %{{:delete, "/containers/ctr-sandbox"} => {500, %{"message" => "device busy"}}}
 
       log =
         capture_log(fn ->
-          {:ok, requests} =
+          {{:error, {:compose, {:cleanup_incomplete, failures}}}, requests} =
             with_recorder(handle, routes, fn handle -> Compose.release(handle) end)
+
+          assert [{"/containers/ctr-sandbox", {:docker, {:http_status, 500, _}}}] = failures
 
           # Three passes over the whole sequence, not one abandoned attempt: the
           # usual cause is a container that has not finished going away.
@@ -928,6 +929,22 @@ defmodule CrowdControl.Provider.ComposeUnitTest do
         end)
 
       assert log =~ "compose teardown incomplete"
+    end
+
+    test "an unavailable volume inventory cannot confirm cleanup of a rebuilt handle" do
+      {acquired, _endpoint, _requests} = acquire!([])
+      handle = %{acquired | network_ids: nil}
+      routes = %{{:get, "/volumes"} => {503, %{"message" => "busy"}}}
+
+      # A handle from this acquisition has exact targets; it must not add
+      # resources discovered by label, or depend on this listing succeeding.
+      assert {:ok, exact} = with_recorder(acquired, routes, &Compose.release/1)
+      refute "/volumes" in paths(exact, :get)
+
+      assert {{:error, {:compose, {:cleanup_incomplete, [{"/volumes", _}]}}}, requests} =
+               with_recorder(handle, routes, &Compose.release/1)
+
+      assert "/containers/ctr-sandbox" in paths(requests, :delete)
     end
 
     test "release/1 on a handle that never provisioned touches nothing" do
@@ -1060,7 +1077,7 @@ defmodule CrowdControl.Provider.ComposeUnitTest do
 
       # term_to_binary, never inspect: Provider.Endpoint redacts on inspect and
       # a struct field would make the assertion vacuous.
-      bytes = :erlang.term_to_binary(Compose.scrub(persistable(handle)))
+      bytes = :erlang.term_to_binary(Compose.scrub(handle))
 
       refute bytes =~ Provider.token(@session)
       refute bytes =~ "sk-real-secret"
@@ -1073,18 +1090,18 @@ defmodule CrowdControl.Provider.ComposeUnitTest do
       scrubbed = Compose.scrub(handle)
 
       refute Keyword.has_key?(scrubbed.config, :api_key)
-      assert Keyword.has_key?(scrubbed.config, :image)
+      refute Keyword.has_key?(scrubbed.config, :image)
     end
 
     test "a service spec's env is stripped too, since Store cannot see into it" do
       specs = [%{name: "db", image: "db:1", egress: :none, env: %{"PGPASSWORD" => "hunter2"}}]
       {handle, _endpoint, _requests} = acquire!(services: specs)
 
-      scrubbed = Compose.scrub(persistable(handle))
+      scrubbed = Compose.scrub(handle)
 
       refute :erlang.term_to_binary(scrubbed) =~ "hunter2"
-      # The rest of the spec survives, so release/1 still knows what it built.
-      assert [%{name: "db", image: "db:1"}] = scrubbed.config[:services]
+      refute Keyword.has_key?(scrubbed.config, :services)
+      assert {"db", _id} = List.keyfind(scrubbed.containers, "db", 0)
     end
 
     test "a scrubbed handle can still be reconnected" do
@@ -1378,10 +1395,55 @@ defmodule CrowdControl.Provider.ComposeUnitTest do
       assert "/networks/#{@project}-sbx" in paths(requests, :delete)
     end
 
-    test "a 409 on network create is reuse, since the name and posture are derived" do
+    test "a conflicting sandbox bridge is never trusted to be internal" do
       routes = %{{:post, "/networks/create"} => {409, %{"message" => "already exists"}}}
 
-      assert {{:ok, _handle, _endpoint}, _requests} = acquire(routes: routes)
+      assert {{:error, {:docker, {:http_status, 409, _}}}, requests} = acquire(routes: routes)
+      assert paths(requests, :post) == ["/networks/create"]
+      assert paths(requests, :delete) == []
+    end
+
+    test "a publish conflict rolls back only the acquired network, by ID, without discovery" do
+      routes = %{
+        {:post, "/networks/create"} => fn req ->
+          if request_body(req)["Internal"],
+            do: {201, %{"Id" => "our-sbx"}},
+            else: {409, %{"message" => "unrelated NAT bridge"}}
+        end
+      }
+
+      assert {{:error, {:docker, {:http_status, 409, _}}}, requests} =
+               acquire(routes: routes, networks: [%{name: "brw"}], volumes: [%{name: "shared"}])
+
+      assert paths(requests, :delete) == ["/networks/our-sbx"]
+      refute "/networks" in paths(requests, :get)
+      refute "/volumes" in paths(requests, :get)
+    end
+
+    test "a 201 returning a prior volume is a conflict, not permission to mount or delete it" do
+      routes = %{
+        {:post, "/volumes/create"} => fn req ->
+          body = request_body(req)
+
+          if body["Name"] == @project <> "-old",
+            do: {201, put_in(body, ["Labels", "crowd_control.acquire_id"], "previous")},
+            else: {201, body}
+        end
+      }
+
+      volumes = [%{name: "new"}, %{name: "old"}, %{name: "later"}]
+
+      assert {{:error, {:compose, {:name_conflict, name}}}, requests} =
+               acquire(routes: routes, volumes: volumes)
+
+      assert name == @project <> "-old"
+      refute "/containers/create" in paths(requests, :post)
+
+      assert paths(requests, :delete) == [
+               "/networks/#{@project}-sbx",
+               "/networks/#{@project}-pub",
+               "/volumes/#{@project}-new"
+             ]
     end
   end
 
@@ -1573,8 +1635,7 @@ defmodule CrowdControl.Provider.ComposeUnitTest do
 
       {handle, _endpoint, _requests} = acquire!(services: specs)
 
-      assert [spec] = Compose.scrub(handle).config[:services]
-      refute Map.has_key?(spec, :files)
+      refute :erlang.term_to_binary(Compose.scrub(handle)) =~ "big"
     end
 
     test "archive/2 round-trips through :erl_tar, each entry with its own mode" do
@@ -1994,14 +2055,6 @@ defmodule CrowdControl.Provider.ComposeUnitTest do
     [image: "sandbox:dev", session_key: @session, owner: "node-a"]
   end
 
-  # `:req_adapter` is a test-only closure over this test's own options, so
-  # term_to_binary would find every secret in its captured environment and the
-  # assertion would be about the harness rather than about the handle. Nothing
-  # in production sets it.
-  defp persistable(handle) do
-    %{handle | config: Keyword.delete(handle.config, :req_adapter)}
-  end
-
   # Drives a gate with an adapter that raises, so a passing assertion also
   # proves nothing reached the transport.
   defp gate(opts) do
@@ -2096,8 +2149,8 @@ defmodule CrowdControl.Provider.ComposeUnitTest do
 
   defp default_route(req, key, opts) do
     case key do
-      {:post, "/networks/create"} -> {201, %{"Id" => "net"}}
-      {:post, "/volumes/create"} -> {201, %{"Name" => "vol"}}
+      {:post, "/networks/create"} -> {201, %{"Id" => request_body(req)["Name"]}}
+      {:post, "/volumes/create"} -> {201, request_body(req)}
       {:post, "/containers/create"} -> {201, %{"Id" => "ctr-" <> service_of(req, opts)}}
       {:post, path} -> post_route(path)
       {:put, "/containers/" <> _} -> {200, ""}

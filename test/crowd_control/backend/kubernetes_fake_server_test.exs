@@ -176,6 +176,84 @@ defmodule CrowdControl.Backend.KubernetesFakeServerTest do
     end
   end
 
+  describe "live reader over a scripted exec channel" do
+    test "a throttled idle poll keeps the same stream; a later 404 ends it once" do
+      server =
+        start_supervised!(
+          {K8sFakeServer,
+           scripts: [[frames: [{:await, self()}, {:stdout, "still here"}], finish: :hold]]}
+        )
+
+      test = self()
+      status = start_supervised!({Agent, fn -> 429 end})
+
+      adapter = fn req ->
+        code = Agent.get(status, & &1)
+        send(test, {:poll, code})
+        {req, Req.Response.new(status: code, body: %{"message" => "unavailable"})}
+      end
+
+      handle = reader_handle(server, req_adapter: adapter, pod_poll_ms: 10)
+      {:ok, reader} = Kubernetes.start_reader(handle, self(), CrowdControl.Backend.new_cursor())
+      mon = Process.monitor(reader)
+      assert_receive {:paused, socket}, 2_000
+      assert_receive {:poll, 429}, 2_000
+      assert_receive {:poll, 429}, 2_000
+      send(socket, :resume)
+      assert_receive {:"$gen_cast", {:stdout_data, "still here"}}, 2_000
+      Agent.update(status, fn _ -> 404 end)
+      assert_receive {:poll, 404}, 2_000
+      assert_receive {:"$gen_cast", :eof}, 2_000
+      assert_receive {:DOWN, ^mon, :process, ^reader, :normal}, 2_000
+      refute_received {:"$gen_cast", _}
+      assert [_one_exec] = K8sFakeServer.requests(server)
+    end
+
+    @tag capture_log: true
+    test "late frames from a paused channel cannot advance the resumed cursor" do
+      server =
+        start_supervised!(
+          {K8sFakeServer,
+           scripts: [
+             [frames: [{:stdout, "abcd"}, {:await, self()}, {:stdout, "ef"}]],
+             [frames: [{:stdout, "ef"}]]
+           ]}
+        )
+
+      adapter = fn req -> {req, Req.Response.new(status: 404, body: %{})} end
+      handle = reader_handle(server, req_adapter: adapter, max_inflight_bytes: 4)
+      cursor = %{byte_offset: 9, buffer: "line"}
+      {:ok, reader} = Kubernetes.start_reader(handle, self(), cursor)
+      mon = Process.monitor(reader)
+      assert_receive {:"$gen_cast", {:stdout_data, "abcd"}}, 2_000
+      assert_receive {:paused, socket}, 2_000
+
+      # Release the old socket only *after* the reader has left the drain.
+      session = self()
+      draining? = fn -> {:process, session} in elem(Process.info(reader, :monitors), 1) end
+      CrowdControl.TestHelpers.wait_until(draining?)
+      send(reader, {:cc_ack, 4})
+      CrowdControl.TestHelpers.wait_until(fn -> not draining?.() end)
+      send(socket, :resume)
+
+      assert_receive {:"$gen_cast", {:stdout_data, "ef"}}, 2_000
+      assert_receive {:"$gen_cast", :eof}, 2_000
+      assert_receive {:DOWN, ^mon, :process, ^reader, :normal}, 2_000
+      refute_received {:"$gen_cast", _}
+      assert [first, second] = K8sFakeServer.requests(server)
+      assert URI.decode(first) =~ "command=+10"
+      assert URI.decode(second) =~ "command=+14"
+    end
+  end
+
+  defp reader_handle(server, config) do
+    %Kubernetes{
+      pod_name: "cc-x",
+      tee_path: "/out",
+      config: K8sFakeServer.config(server) ++ config
+    }
+  end
+
   describe "a mid-stream drop (blocker: a channel death that kills its caller)" do
     test "an abrupt close arrives as {:exec_down, pid, transport error}" do
       server =

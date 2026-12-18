@@ -180,6 +180,52 @@ defmodule CrowdControl.Provider.DockerUnitTest do
   end
 
   describe "acquire rollback (blocker: a leaked container)" do
+    test "a no-NAT request never adopts or removes a conflicting NAT bridge" do
+      adapter = fn req ->
+        assert decoded_body(req)["Options"]["com.docker.network.bridge.enable_ip_masquerade"] ==
+                 "false"
+
+        respond(req, fn
+          {:post, "/networks/create"} -> {409, %{"message" => "bridge already exists"}}
+        end)
+      end
+
+      assert {:error, {:docker, {:http_status, 409, _}}} = acquire(adapter, egress: :no_nat)
+    end
+
+    test "a lost network response permits rollback only for this request's network ID" do
+      for ours? <- [false, true] do
+        {:ok, labels} = Agent.start_link(fn -> nil end)
+        parent = self()
+
+        adapter = fn req ->
+          respond(req, fn
+            {:post, "/networks/create"} ->
+              Agent.update(labels, fn _ -> decoded_body(req)["Labels"] end)
+              {500, %{"message" => "lost response"}}
+
+            {:get, "/networks/cc-sbx-" <> @session} ->
+              values = Agent.get(labels, & &1)
+
+              values =
+                if ours?,
+                  do: values,
+                  else: Map.put(values, "crowd_control.acquire_id", "previous")
+
+              {200, %{"Id" => "network-id", "Labels" => values}}
+
+            {:delete, path} ->
+              send(parent, {:deleted, path})
+              {204, ""}
+          end)
+        end
+
+        assert {:error, {:docker, {:http_status, 500, _}}} = acquire(adapter, egress: :allow)
+        if ours?, do: assert_received({:deleted, "/networks/network-id"})
+        refute_received {:deleted, _}
+      end
+    end
+
     test "a failed start deletes the container and the network" do
       {:ok, agent} = Agent.start_link(fn -> [] end)
 
@@ -198,7 +244,7 @@ defmodule CrowdControl.Provider.DockerUnitTest do
 
       calls = Agent.get(agent, &Enum.reverse(&1))
       assert {:delete, "/containers/ctr"} in calls
-      assert {:delete, "/networks/cc-sbx-#{@session}"} in calls
+      assert {:delete, "/networks/net"} in calls
     end
 
     test "a health timeout deletes the sandbox" do
@@ -266,7 +312,21 @@ defmodule CrowdControl.Provider.DockerUnitTest do
       # A Req adapter signals a transport failure by returning the exception in
       # place of a response, not an {:error, _} tuple.
       adapter = fn req -> {req, %Req.TransportError{reason: :econnrefused}} end
-      assert :ok = Docker.release(handle(req_adapter: adapter))
+
+      assert {:error, {:docker, {:transport, :econnrefused}}} =
+               Docker.release(handle(req_adapter: adapter))
+    end
+
+    test "reports a network left behind after the container is gone" do
+      adapter = fn req ->
+        respond(req, fn
+          {:delete, "/containers/ctr"} -> {404, %{}}
+          {:delete, "/networks/" <> _} -> {403, %{"message" => "still attached"}}
+        end)
+      end
+
+      assert {:error, {:docker, {:http_status, 403, _}}} =
+               Docker.release(handle(req_adapter: adapter))
     end
 
     test "is a no-op for a handle that never got a container" do
@@ -398,7 +458,8 @@ defmodule CrowdControl.Provider.DockerUnitTest do
     test "the network is a per-sandbox bridge, not the default one" do
       {:ok, requests} = capture_requests(egress: :allow)
 
-      assert container_body(requests)["HostConfig"]["NetworkMode"] == "cc-sbx-#{@session}"
+      assert container_body(requests)["HostConfig"]["NetworkMode"] == "net"
+      assert container_body(requests)["NetworkingConfig"]["EndpointsConfig"] == %{"net" => %{}}
       assert network_body(requests)["Driver"] == "bridge"
     end
   end

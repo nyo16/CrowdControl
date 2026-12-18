@@ -166,6 +166,7 @@ defmodule CrowdControl.Backend.SandboxdTest do
       assert {:ok, handle} = Sandboxd.provision(opts)
 
       try do
+        assert {:ok, handle} = Sandboxd.exec(handle, "/bin/sh", @echo_cli, %{})
         original = handle.endpoint.base_url
 
         # What Store actually round-trips: no endpoint at all.
@@ -268,8 +269,8 @@ defmodule CrowdControl.Backend.SandboxdTest do
         # The documented consequence of deriving the token instead of storing
         # it. Failing closed is the intended trade against a live credential
         # sitting in DETS.
-        assert {:ok, reattached} = Sandboxd.reattach(handle, Backend.new_cursor())
-        assert {:error, {:sandboxd, :unauthorized}} = API.status(reattached.endpoint, 0)
+        assert {:error, {:sandboxd, :unauthorized}} =
+                 Sandboxd.reattach(handle, Backend.new_cursor())
       after
         Application.put_env(:crowd_control, :sandboxd_secret, "integration-secret-32-bytes-min!!")
         Sandboxd.destroy(handle_for(opts))

@@ -114,9 +114,8 @@ defmodule CrowdControl.SessionTest do
     end
 
     test "rejects a prompt once the subprocess has exited" do
-      # The `:completed when not state.exited` gate is what makes multi-turn
-      # possible; `exited` is the half that keeps it honest. Without it the
-      # session happily writes prompts into a dead process forever.
+      # A completed turn can accept a new prompt, but a process that has
+      # reached EOF cannot.
       Process.flag(:trap_exit, true)
       {:ok, pid} = start_fake_session()
       Session.subscribe(pid)

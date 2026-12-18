@@ -13,6 +13,7 @@ defmodule CrowdControl.Backend.SandboxdDurabilityTest do
   alias CrowdControl.Provider
   alias CrowdControl.Provider.Endpoint
   alias CrowdControl.Reaper
+  alias CrowdControl.Session
   alias CrowdControl.Store
 
   @session "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
@@ -77,7 +78,7 @@ defmodule CrowdControl.Backend.SandboxdDurabilityTest do
       assert reattached.endpoint.token == Provider.token(@session)
 
       assert {:ok, reader} = Sandboxd.start_reader(reattached, self(), cursor)
-      assert is_pid(reader)
+      assert_receive {:stream, ^reader, "offset=4096"}
     end
 
     test "the reader resumes at the persisted offset, not at zero" do
@@ -108,9 +109,60 @@ defmodule CrowdControl.Backend.SandboxdDurabilityTest do
 
       # reconnect/1 itself succeeds — the container is still there — but the
       # derived token no longer matches the one the sandbox was started with.
-      # The failure surfaces on first use, tagged, not as a mysterious hang.
-      assert {:ok, reattached} = Sandboxd.reattach(handle, Backend.new_cursor())
-      refute reattached.endpoint.token == handle.endpoint.token
+      assert {:error, {:sandboxd, :unauthorized}} =
+               Sandboxd.reattach(handle, Backend.new_cursor())
+
+      assert_receive {:disconnected, @session}
+      refute_received {:released, _}
+      refute_received {:stream, _, _}
+    end
+
+    test "a lost transport detaches a real session without releasing work or forgetting the cursor" do
+      record =
+        Store.build(
+          key: @session,
+          backend: Sandboxd,
+          handle: Sandboxd.scrub(handle()),
+          byte_offset: 4096,
+          buffer: "partial",
+          opts: [backend: Sandboxd]
+        )
+
+      Store.put(@session, record)
+      assert {:ok, pid} = Session.start_reattached(record)
+      ref = Process.monitor(pid)
+      assert :ok = Session.subscribe(pid)
+      assert_receive {:stream, reader, "offset=4096"}
+
+      for _ <- 1..4, do: send(reader, :connection_lost)
+
+      assert_receive {:crowd_control, ^pid, {:error, {:sandboxd, {:transport, :closed}}}}, 2_000
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+      assert_receive {:disconnected, @session}
+      assert {:ok, %{byte_offset: 4096, buffer: "partial"}} = Store.get(@session)
+      refute_received {:released, _}
+    end
+
+    test "a confirmed capture error reaches subscribers and cleans up the failed sandbox" do
+      record =
+        Store.build(
+          key: @session,
+          backend: Sandboxd,
+          handle: Sandboxd.scrub(handle()),
+          byte_offset: 4096,
+          buffer: "",
+          opts: [backend: Sandboxd]
+        )
+
+      Store.put(@session, record)
+      assert {:ok, pid} = Session.start_reattached(record)
+      assert :ok = Session.subscribe(pid)
+      assert_receive {:stream, reader, "offset=4096"}
+      send(reader, :capture_failed)
+
+      assert_receive {:crowd_control, ^pid, {:error, {:sandboxd, "capture_write_failed"}}}, 1_000
+      assert_receive {:released, @session}
+      assert :error = Store.get(@session)
     end
   end
 
@@ -329,6 +381,49 @@ defmodule CrowdControl.Backend.SandboxdDurabilityTest do
     })
   end
 
+  # The daemon still expects the token derived from the original secret.
+  def respond(%{url: %{path: "/v1/status"}} = req) do
+    token = :crypto.mac(:hmac, :sha256, @secret, @session) |> Base.url_encode64(padding: false)
+
+    if req.headers["authorization"] == ["Bearer " <> token] do
+      error = Process.get(:capture_error)
+
+      body = %{
+        "alive" => is_nil(error),
+        "started" => true,
+        "bytes" => 4096,
+        "exit_status" => nil,
+        "error" => error
+      }
+
+      {req, Req.Response.new(status: 200, body: body)}
+    else
+      {req, Req.Response.new(status: 401, body: "")}
+    end
+  end
+
+  def respond(%{url: %{path: "/v1/stream"}} = req) do
+    send(listener(), {:stream, self(), req.url.query})
+
+    body = %Req.Response.Async{
+      pid: self(),
+      ref: make_ref(),
+      stream_fun: fn
+        _, :connection_lost ->
+          {:error, %Req.TransportError{reason: :closed}}
+
+        _, :capture_failed ->
+          Process.put(:capture_error, "capture_write_failed")
+          {:ok, [:done]}
+
+        _, _ ->
+          :unknown
+      end
+    }
+
+    {req, Req.Response.new(status: 200, body: body)}
+  end
+
   defmodule StubProvider do
     @moduledoc false
     @behaviour CrowdControl.Provider
@@ -347,8 +442,15 @@ defmodule CrowdControl.Backend.SandboxdDurabilityTest do
       {:ok, handle,
        %CrowdControl.Provider.Endpoint{
          base_url: "http://127.0.0.1:41111",
-         token: CrowdControl.Provider.token(handle.session_key || @session)
+         token: CrowdControl.Provider.token(handle.session_key || @session),
+         req_options: [adapter: &Parent.respond/1]
        }}
+    end
+
+    @impl true
+    def disconnect(handle) do
+      send(Parent.listener(), {:disconnected, handle.session_key})
+      :ok
     end
 
     @impl true

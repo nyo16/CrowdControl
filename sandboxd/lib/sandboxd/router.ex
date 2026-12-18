@@ -5,10 +5,10 @@ defmodule Sandboxd.Router do
   | Method | Path | Body / Query | Notes |
   |---|---|---|---|
   | `GET` | `/v1/health` | — | readiness; the only unauthenticated route, and it returns no state |
-  | `POST` | `/v1/exec` | `{executable, args, env}` | one exec per sandbox lifetime; second call is `409` |
+  | `POST` | `/v1/exec` | `{executable, args, env, max_stream_bytes?}` | one exec per sandbox lifetime; second call is `409` |
   | `POST` | `/v1/stdin` | `{data: base64}` | appends to the live process's stdin |
   | `GET` | `/v1/stream` | `?offset=N` | chunked bytes from a 0-indexed byte offset |
-  | `GET` | `/v1/status` | `?wait_ms=N` | `{alive, exit_status, bytes}`, long-polled |
+  | `GET` | `/v1/status` | `?wait_ms=N` | `{alive, started, exit_status, bytes, error?, capabilities}`, long-polled |
   | `PUT` | `/v1/files/*path` | raw bytes, `?mode=0600` | writes inside the sandbox |
   | `POST` | `/v1/shutdown` | — | kills the CLI; the *sandbox* is the provider's to destroy |
 
@@ -69,8 +69,9 @@ defmodule Sandboxd.Router do
   post "/v1/exec" do
     with {:ok, executable} <- fetch_string(conn.params, "executable"),
          {:ok, args} <- fetch_args(conn.params),
-         {:ok, env} <- fetch_env(conn.params) do
-      case Exec.exec(executable, args, env) do
+         {:ok, env} <- fetch_env(conn.params),
+         {:ok, limit} <- fetch_limit(conn.params["max_stream_bytes"]) do
+      case Exec.exec(executable, args, env, limit) do
         :ok ->
           json(conn, 200, %{ok: true})
 
@@ -121,12 +122,7 @@ defmodule Sandboxd.Router do
             status
           end
 
-        json(conn, 200, %{
-          alive: status.alive,
-          exit_status: status.exit_status,
-          bytes: status.bytes,
-          started: status.started
-        })
+        json(conn, 200, Map.put(status, :capabilities, ["max_stream_bytes"]))
 
       :error ->
         json(conn, 400, %{error: "wait_ms must be an integer between 0 and #{@max_wait_ms}"})
@@ -179,6 +175,10 @@ defmodule Sandboxd.Router do
       |> put_resp_content_type("application/octet-stream")
       |> send_chunked(200)
 
+    stream_chunks(conn, offset)
+  end
+
+  defp stream_chunks(conn, offset) do
     Capture.stream(offset)
     |> Enum.reduce_while(conn, fn chunk, conn ->
       case chunk(conn, chunk) do
@@ -192,9 +192,19 @@ defmodule Sandboxd.Router do
           {:halt, conn}
       end
     end)
+  rescue
+    # The response is already chunked. Keep errors out of the byte stream;
+    # the reader checks status after the response ends.
+    File.Error ->
+      :ok = Exec.capture_read_failed()
+      conn
   end
 
   # --- Param handling ---
+
+  defp fetch_limit(nil), do: {:ok, nil}
+  defp fetch_limit(n) when is_integer(n) and n >= 0, do: {:ok, n}
+  defp fetch_limit(_), do: {:error, "max_stream_bytes must be a non-negative integer"}
 
   defp fetch_string(params, key) do
     case Map.get(params, key) do

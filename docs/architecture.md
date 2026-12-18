@@ -361,6 +361,15 @@ kubeconfig included, as its last message — then starts five children under
 `start_session/1` maps `{:error, :max_children}` to `{:error, :max_sessions_reached}`, so the
 `max_children` cap surfaces as a named condition rather than a supervisor internal.
 
+The supervisor reserves each slot immediately. The children provision concurrently;
+the caller waits until all are prepared before authorizing initial prompts, then
+accepts the batch once all handshakes and writes have succeeded. Until acceptance
+each child watches the caller and cleans up on cancellation. `:start_timeout`
+(default 900,000 ms per session) is separate from the turn deadline and
+`run_many/3`'s `:round_timeout` (default 60,000 ms). A provision still running
+after cancellation must finish before it can release its resource. Never assume
+a timed-out write was not delivered.
+
 A crashed session is not permission to run its initial prompt again. A local
 session ends. For a recoverable remote session, a configured reaper can attach
 to the surviving sandbox using its record and output cursor, without starting a
@@ -377,13 +386,14 @@ stop. For a local subprocess that barely matters; for a billed sandbox it is the
 
 ```mermaid
 graph TD
-    START["sweep: boot, then every :sweep_interval — default 5 min"] --> LL["backend.list_live/1, owner-scoped"]
+    START["sweep: boot, then every :sweep_interval — default 5 min"] --> SNAP["snapshot Store.all/0"]
+    SNAP --> LL["backend.list_live/1, owner-scoped"]
     LL -->|"{:error, _}"| SKIP["skip this backend<br/>warn, destroy nothing"]
-    LL -->|"{:ok, live}"| CMP["compare with Store.all/0<br/>filtered to this backend + owner"]
+    LL -->|"{:ok, live}"| CMP["compare with snapshot<br/>filtered to this backend + owner"]
     CMP --> C1["live and stored"]
     CMP --> C2["live, not stored"]
     CMP --> C3["stored, not live"]
-    C1 --> RA["Session.start_reattached/1<br/>under SessionSupervisor"]
+    C1 --> RA["recover under SessionSupervisor<br/>claim key and read latest cursor"]
     C2 --> OWN{"handle owner matches?"}
     OWN -->|no| REFUSE["refuse, warn"]
     OWN -->|yes| GR{"younger than reap_grace_ms?<br/>unknown age counts as young"}
@@ -397,6 +407,12 @@ graph TD
     style PD fill:#ff922b,color:#fff
     style REFUSE fill:#868e96,color:#fff
 ```
+
+A listing cannot prove a record stale if that record was written during discovery. Only records
+from the initial snapshot can be pruned, and only by the inventory that owns the recorded target.
+Before destroying a sandbox, the reaper claims the same node-local key as a session and reads the
+store again. An intervening attachment, a changed stale record or a new record for an orphan stops
+that destruction.
 
 Every destructive branch requires positive evidence, and the bias is fail-open in three places: a
 backend whose `list_live/1` errors is **skipped**, never read as "nothing is live"; an unknown age
@@ -472,42 +488,20 @@ record and destroys every one of them as an orphan.
 `CrowdControl.Provider.resolve/1` mirrors this exactly, with the one deliberate difference already
 noted: no default, and a missing `:provider` raises rather than guessing.
 
-### Two callbacks that are probed, not declared
+### Optional backend recovery callbacks
 
-`reattachable?/0` and `age_ms/1` are not in the `CrowdControl.Backend` behaviour. Both are reached
-through `function_exported?/3`:
+`CrowdControl.Backend` declares three optional capabilities that affect persistence and reaping:
 
-```elixir
-Backend.reattachable?(module)   # Code.ensure_loaded? and function_exported? and module.reattachable?()
-Provider.age_ms(module, handle) # nil unless the module exports age_ms/1
-```
-
-The probe is what supplies an answer for a module that defines neither, and both fallbacks point the
-safe way:
-
-- **`reattachable?/0` absent ⇒ `false` ⇒ no store writes at all.** `Session` consults it once, in
-  `init/1`, to set `:persist?`. `Backend.Local` returns `false` explicitly: a local subprocess dies
-  with the VM, so there is nothing to reattach to and a store write per stdout chunk would be pure
-  overhead. `Docker`, `Kubernetes` and `Sandboxd` all return `true`.
-- **`age_ms/1` absent ⇒ `nil` ⇒ the reaper reads "unknown age" as "too young to reap".** That is
-  fail-open, and the direction is correct, but it has a sharp edge worth naming: a `Provider` that
-  omits `age_ms/1` leaks every orphan forever, because `Backend.Sandboxd` *does* export `age_ms/1`, so
-  the reaper always consults it, and `Provider.age_ms/2` returns `nil` for a provider with no
-  callback. The `CrowdControl.Provider` moduledoc spells the chain out and says to implement it; both
-  shipped Docker-shaped providers read it from the `crowd_control.created_at` label they set at create
-  time.
-
-Note the asymmetry, since it is visible in the source: `CrowdControl.Provider` *does* declare
-`age_ms/1`, as an `@optional_callbacks` entry. `CrowdControl.Backend` declares neither of the two. The
-practical consequence is that a backend cannot be warned about omitting them at compile time, which is
-what makes the two defaults above the entire contract.
-
-Two more things about the reaper's probes. The fail-open `nil` above is the *provider* fallback; a
-**backend** that exports no `age_ms/1` at all gets no grace window — `Reaper.within_grace?/3` answers
-`false` for it, so its unstored, owner-matched sandboxes are destroyed on the first sweep that sees
-them. Every shipped reattachable backend exports it. And a third function is probed the same way:
-`sweep_orphans/1`, which the reaper calls after a successful `list_live/1` only when the backend
-exports it.
+- **`reattachable?/0`** defaults to `false`, so sessions skip store writes. `Backend.Local`
+  explicitly returns `false`: the subprocess dies with the VM. `Docker`, `Kubernetes` and
+  `Sandboxd` return `true`.
+- **`age_ms/1`** lets the reaper spare sandboxes still inside the grace window. Returning `nil`
+  protects the sandbox because its age is unknown. Omitting the callback on a **backend** skips
+  the age check entirely. Every shipped reattachable backend implements it. `Backend.Sandboxd`
+  delegates to `Provider.age_ms/2`, which returns `nil` if the **provider** omits `age_ms/1`;
+  such a provider's orphans will never pass the age check.
+- **`sweep_orphans/1`** runs only after a successful inventory listing. Without it the reaper
+  does no additional cleanup of objects beside the sandbox.
 
 ### `Backend.safe/2` catches `:exit` and never rescues
 

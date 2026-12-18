@@ -85,25 +85,90 @@ defmodule CrowdControl.Backend.SandboxdUnitTest do
     end
   end
 
-  describe "reader :eof contract (blocker: a session hanging on a dead stream)" do
-    test "casts :eof exactly once when the stream cannot even be opened" do
+  describe "reader completion and reconnect" do
+    test "an unreachable stream detaches rather than reporting EOF" do
       endpoint = endpoint(fn req -> {req, %Req.TransportError{reason: :econnrefused}} end)
 
       {:ok, _reader} =
         Sandboxd.start_reader(handle(endpoint: endpoint), self(), Backend.new_cursor())
 
-      assert_receive {:"$gen_cast", :eof}, 1_000
-      refute_receive {:"$gen_cast", :eof}, 100
+      assert_receive {:"$gen_cast",
+                      {:reader_disconnected, {:sandboxd, {:transport, :econnrefused}}}},
+                     2_000
+
+      refute_received {:"$gen_cast", :eof}
     end
 
-    test "casts :eof exactly once when the agent rejects the token" do
+    test "a midstream disconnect resumes byte-exactly and a failed status poll is retried" do
+      test = self()
+
+      endpoint =
+        endpoint(fn req ->
+          send(test, {:request, req.url.path, req.url.query})
+
+          case {req.url.path, req.url.query} do
+            {"/v1/stream", "offset=7"} ->
+              stream(req, [{:ok, [data: "ab"]}, {:error, %Req.TransportError{reason: :closed}}])
+
+            {"/v1/stream", "offset=9"} ->
+              stream(req, [{:ok, [{:data, "cd"}, :done]}])
+
+            {"/v1/status", _} ->
+              if Process.put(:status_requested, true) do
+                status(200, %{
+                  "alive" => false,
+                  "started" => true,
+                  "exit_status" => 0,
+                  "bytes" => 11
+                }).(req)
+              else
+                {req, %Req.TransportError{reason: :timeout}}
+              end
+          end
+        end)
+
+      {:ok, _} =
+        Sandboxd.start_reader(handle(endpoint: endpoint), self(), %{byte_offset: 7, buffer: ""})
+
+      assert_receive {:request, "/v1/stream", "offset=7"}
+      assert_receive {:"$gen_cast", {:stdout_data, "ab"}}
+      assert_receive {:request, "/v1/stream", "offset=9"}, 1_000
+      assert_receive {:"$gen_cast", {:stdout_data, "cd"}}
+      assert_receive {:request, "/v1/status", _}
+      assert_receive {:request, "/v1/status", _}, 1_000
+      assert_receive {:"$gen_cast", :eof}
+      refute_received {:"$gen_cast", _}
+    end
+
+    test "a daemon limit failure is not a clean exit" do
+      endpoint =
+        endpoint(fn
+          %{url: %{path: "/v1/stream"}} = req ->
+            stream(req, [{:ok, [:done]}])
+
+          req ->
+            status(200, %{
+              "alive" => false,
+              "started" => true,
+              "exit_status" => nil,
+              "bytes" => 0,
+              "error" => "stream_too_large"
+            }).(req)
+        end)
+
+      {:ok, _} = Sandboxd.start_reader(handle(endpoint: endpoint), self(), Backend.new_cursor())
+      assert_receive {:"$gen_cast", {:reader_error, :stream_too_large}}, 1_000
+      refute_received {:"$gen_cast", :eof}
+    end
+
+    test "a rejected token detaches without an EOF" do
       endpoint = endpoint(fn req -> {req, Req.Response.new(status: 401, body: "")} end)
 
       {:ok, _reader} =
         Sandboxd.start_reader(handle(endpoint: endpoint), self(), Backend.new_cursor())
 
-      assert_receive {:"$gen_cast", :eof}, 1_000
-      refute_receive {:"$gen_cast", :eof}, 100
+      assert_receive {:"$gen_cast", {:reader_disconnected, {:sandboxd, :unauthorized}}}, 1_000
+      refute_received {:"$gen_cast", :eof}
     end
 
     test "casts no :eof and delivers nothing before the stream is opened" do
@@ -113,7 +178,7 @@ defmodule CrowdControl.Backend.SandboxdUnitTest do
                Sandboxd.start_reader(handle(endpoint: nil), self(), Backend.new_cursor())
     end
 
-    test "an abnormal exit from the stream task still produces exactly one :eof" do
+    test "an abnormal stream task exit is transport loss, not EOF" do
       # Finch links its worker to the process opening the stream. Fail that
       # worker in the adapter, not the reader before it has opened the stream.
       endpoint =
@@ -125,8 +190,11 @@ defmodule CrowdControl.Backend.SandboxdUnitTest do
       {:ok, _reader} =
         Sandboxd.start_reader(handle(endpoint: endpoint), self(), Backend.new_cursor())
 
-      assert_receive {:"$gen_cast", :eof}, 1_000
-      refute_receive {:"$gen_cast", :eof}, 100
+      assert_receive {:"$gen_cast",
+                      {:reader_disconnected, {:sandboxd, {:transport, :stream_task_exit}}}},
+                     2_000
+
+      refute_received {:"$gen_cast", :eof}
     end
 
     test "the session's own exit stops the reader without a pointless :eof" do
@@ -205,12 +273,10 @@ defmodule CrowdControl.Backend.SandboxdUnitTest do
       assert {:ok, 3} = Sandboxd.await_exit(handle(endpoint: endpoint), 1_000)
     end
 
-    test "an unreachable agent is exited-but-unknown, not a timeout" do
-      # {:ok, nil} is the behaviour's spelling for that. Reporting :timeout would
-      # make Session wait out its full timeout on a sandbox that is already gone.
+    test "an unreachable agent is not proof of exit" do
       endpoint = endpoint(fn req -> {req, %Req.TransportError{reason: :econnrefused}} end)
 
-      assert {:ok, nil} = Sandboxd.await_exit(handle(endpoint: endpoint), 1_000)
+      assert :timeout = Sandboxd.await_exit(handle(endpoint: endpoint), 1_000)
     end
 
     test "a still-running CLI times out" do
@@ -247,11 +313,43 @@ defmodule CrowdControl.Backend.SandboxdUnitTest do
   end
 
   describe "reattach/2 (blocker: reattaching to a stale port)" do
-    test "rebuilds the endpoint from the provider" do
-      handle = handle(provider: __MODULE__.ReconnectingProvider, endpoint: nil)
+    test "authenticates the rebuilt endpoint, accepting completed output from a legacy v1 agent" do
+      adapter = fn req ->
+        assert req.url.path == "/v1/status"
+        assert req.headers["authorization"] == ["Bearer fresh"]
+
+        status(200, %{"alive" => false, "started" => true, "bytes" => 3, "exit_status" => 0}).(
+          req
+        )
+      end
+
+      handle = reconnecting(adapter)
 
       assert {:ok, reattached} = Sandboxd.reattach(handle, Backend.new_cursor())
       assert reattached.endpoint.base_url == "http://127.0.0.1:49999"
+    end
+
+    test "rejects the wrong execution or a cursor past the capture" do
+      fresh = %{"started" => false, "alive" => false, "exit_status" => nil, "bytes" => 0}
+      running = %{fresh | "started" => true, "alive" => true, "bytes" => 2}
+
+      assert {:error, {:sandboxd, :not_started}} =
+               Sandboxd.reattach(reconnecting(status(200, fresh)), Backend.new_cursor())
+
+      assert {:error, {:sandboxd, :capture_truncated}} =
+               Sandboxd.reattach(reconnecting(status(200, running)), %{byte_offset: 3, buffer: ""})
+
+      for body <- [
+            Map.delete(running, "started"),
+            %{running | "alive" => 1},
+            %{running | "bytes" => -1},
+            %{running | "started" => false},
+            %{running | "exit_status" => 0},
+            Map.put(running, "error", "reader_failed")
+          ] do
+        assert {:error, {:sandboxd, :invalid_status}} =
+                 Sandboxd.reattach(reconnecting(status(200, body)), Backend.new_cursor())
+      end
     end
 
     test "propagates a reconnect failure" do
@@ -479,6 +577,30 @@ defmodule CrowdControl.Backend.SandboxdUnitTest do
   end
 
   describe "exec/4 staging (blocker: a CLI started before its config exists)" do
+    test "a cap must be advertised before launching and is transmitted even for zero" do
+      fresh = %{"alive" => false, "started" => false, "bytes" => 0, "exit_status" => nil}
+      {legacy, trace} = tracing_endpoint(fn _ -> {200, fresh} end)
+      handle = handle(endpoint: legacy, config: [max_stream_bytes: 0])
+
+      assert {:error, {:sandboxd, :stream_limit_unsupported}} =
+               Sandboxd.exec(handle, "cli", [], %{})
+
+      assert [{:get, "/v1/status"}] = trace.()
+
+      {current, trace} =
+        tracing_endpoint(fn
+          %{method: :get} ->
+            {200, Map.put(fresh, "capabilities", ["max_stream_bytes"])}
+
+          %{method: :post} = req ->
+            assert req.options.json["max_stream_bytes"] == 0
+            {200, %{"ok" => true}}
+        end)
+
+      assert {:ok, _} = Sandboxd.exec(%{handle | endpoint: current}, "cli", [], %{})
+      assert [{:get, "/v1/status"}, {:post, "/v1/exec"}] = trace.()
+    end
+
     test "an adapter that declares no sandbox files issues only the exec POST" do
       # Agent.ClaudeCode is the default resolution and defines no
       # sandbox_files/1, so the seam has to be entirely invisible to it.
@@ -505,7 +627,7 @@ defmodule CrowdControl.Backend.SandboxdUnitTest do
 
     test "a staging failure aborts exec/4 in the backend's own error vocabulary" do
       # Not logged-and-continued: a CLI launched without its config does not
-      # fail, it quietly does the wrong thing. Session's exec_or_destroy/5 turns
+      # fail, it quietly does the wrong thing. Session turns
       # this into a torn-down sandbox, which is the only safe outcome.
       {endpoint, trace} =
         tracing_endpoint(fn
@@ -575,6 +697,30 @@ defmodule CrowdControl.Backend.SandboxdUnitTest do
 
   defp status(code, body), do: fn req -> {req, Req.Response.new(status: code, body: body)} end
 
+  defp reconnecting(adapter) do
+    handle(
+      provider: __MODULE__.ReconnectingProvider,
+      endpoint: nil,
+      provider_handle: %{adapter: adapter}
+    )
+  end
+
+  defp stream(req, messages) do
+    ref = make_ref()
+    for msg <- messages, do: send(self(), {ref, msg})
+
+    async = %Req.Response.Async{
+      pid: self(),
+      ref: ref,
+      stream_fun: fn
+        ^ref, {^ref, msg} -> msg
+        _, _ -> :unknown
+      end
+    }
+
+    {req, Req.Response.new(status: 200, body: async)}
+  end
+
   defp recording_endpoint do
     {:ok, agent} = Agent.start_link(fn -> nil end)
 
@@ -629,7 +775,11 @@ defmodule CrowdControl.Backend.SandboxdUnitTest do
     @impl true
     def reconnect(handle) do
       {:ok, handle,
-       %CrowdControl.Provider.Endpoint{base_url: "http://127.0.0.1:49999", token: "fresh"}}
+       %CrowdControl.Provider.Endpoint{
+         base_url: "http://127.0.0.1:49999",
+         token: "fresh",
+         req_options: [adapter: handle.adapter]
+       }}
     end
 
     @impl true

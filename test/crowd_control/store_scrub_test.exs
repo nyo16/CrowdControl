@@ -3,7 +3,7 @@ defmodule CrowdControl.StoreScrubTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias CrowdControl.{Service, Store}
+  alias CrowdControl.{Backend, Provider, Service, Store}
 
   doctest Store, only: [scrub_opts: 1, scrub_services: 1]
 
@@ -127,6 +127,94 @@ defmodule CrowdControl.StoreScrubTest do
                    backend: {Mod.Backend, provider: {Mod.Provider, region: "eu"}},
                    model: "gateway/model"
                  ]
+      end
+    end
+
+    test "built-in handles keep recovery identity, not transport closures or launch options" do
+      host = "https://worker:SECRET-password@docker.test"
+
+      unsafe = [
+        docker_host: host,
+        req_adapter: fn _ -> host end,
+        token_provider: {GcpCompute.TokenProvider.Static, "SECRET-token"},
+        other_launch_data: "SECRET-launch",
+        max_inflight_bytes: 4096
+      ]
+
+      for module <- [Backend.Docker, Provider.Docker, Provider.Compose] do
+        handle = struct!(module, config: unsafe) |> Map.delete(:daemon_id)
+        clean = module.scrub(handle)
+        refute contains_secret?(clean)
+        assert clean.daemon_id == :crypto.hash(:sha256, host)
+        assert clean.config[:max_inflight_bytes] == 4096
+
+        switched = %{clean | config: [docker_host: "http://other.test"]}
+
+        result =
+          case switched do
+            %Backend.Docker{} ->
+              Backend.Docker.reattach(%{switched | container_id: "id"}, %{})
+
+            %Provider.Docker{} ->
+              Provider.Docker.reconnect(%{switched | container_id: "id"})
+
+            %Provider.Compose{} ->
+              Provider.Compose.reconnect(%{switched | containers: [{"db", "id"}]})
+          end
+
+        assert result == {:error, {:docker, :target_mismatch}}
+      end
+
+      provider = %Provider.Docker{config: unsafe}
+
+      sandbox = %Backend.Sandboxd{
+        config: unsafe,
+        provider: Provider.Docker,
+        provider_handle: provider
+      }
+
+      refute contains_secret?(Backend.Sandboxd.scrub(sandbox))
+    end
+
+    test "built-ins retain control and bounds but never replay provisioning options" do
+      hooks = %{"Stop" => [%{hooks: [{__MODULE__, :stop, []}]}]}
+
+      config = [
+        hooks: hooks,
+        permission_mode: "default",
+        idle_timeout: 700,
+        provider: {Provider.Compose, services: [%{command: ["SECRET-command"]}]},
+        new_launch_option: "SECRET-unknown"
+      ]
+
+      opts = [
+        backend: {Backend.Sandboxd, config},
+        max_messages: 0,
+        max_stream_bytes: 10_000,
+        streaming_behavior: "steer",
+        config: ["SECRET-config"],
+        services: [%{files: [%{content: "SECRET-file"}]}]
+      ]
+
+      clean = Store.scrub_opts(opts)
+      refute contains_secret?(clean)
+      assert clean[:max_messages] == 0
+      assert clean[:max_stream_bytes] == 10_000
+      assert clean[:streaming_behavior] == "steer"
+      assert {Backend.Sandboxd, recovered} = clean[:backend]
+      assert recovered[:hooks] == hooks
+      assert recovered[:permission_mode] == "default"
+      assert recovered[:idle_timeout] == 700
+      assert Store.scrub_opts(clean) == clean
+    end
+
+    test "custom agents and providers keep their own recovery options on built-in backends" do
+      for opts <- [
+            [agent: Mod.Agent, backend: {Backend.Kubernetes, plugin_data: 42}],
+            [backend: {Backend.Sandboxd, provider: {Mod.Provider, region: "eu"}, plugin_data: 42}]
+          ] do
+        assert Store.scrub_opts([token_provider: "SECRET-token", extra: "keep"] ++ opts) ==
+                 [extra: "keep"] ++ opts
       end
     end
 

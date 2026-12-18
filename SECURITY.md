@@ -244,8 +244,10 @@ and revoke or rotate any affected credentials. The patched release omits the
 entire provider spec and OAuth token from session options and built-in handle
 configs. DETS scrubs existing records on open, but rewriting a record does
 not erase old disk blocks, backups or snapshots. See the
-[store upgrade procedure](docs/operations.md#upgrading-stores-written-before-052)
-for custom stores and handling historical copies.
+[store upgrade procedure](docs/operations.md#upgrading-existing-stores)
+for custom stores and handling historical copies. When upgrading from 0.5.2
+or earlier, also rotate credentials supplied through loaded kubeconfigs,
+GCE token providers and request headers that older records may contain.
 
 ### The Kubernetes backend
 

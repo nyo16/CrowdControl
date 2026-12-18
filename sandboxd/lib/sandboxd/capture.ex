@@ -19,8 +19,8 @@ defmodule Sandboxd.Capture do
 
   A rotated capture file invalidates every persisted byte offset, which
   silently corrupts resume — the precise failure the offset cursor exists to
-  prevent. The parent app's `:max_stream_bytes` destroys the sandbox instead.
-  Do not add rotation here.
+  prevent. `Sandboxd.Exec` enforces the requested `max_stream_bytes` even
+  without a connected client. Do not add rotation here.
 
   ## Why readers are notified, not polling
 
@@ -161,7 +161,8 @@ defmodule Sandboxd.Capture do
     # phantom-offset bug, not a performance win.
     case File.open(path, [:append, :raw, :binary]) do
       {:ok, io} ->
-        {:ok, %{path: path, io: io, bytes: existing_bytes(path), final: false, waiters: []}}
+        {:ok, bytes} = :file.position(io, :eof)
+        {:ok, %{path: path, io: io, bytes: bytes, final: false, waiters: []}}
 
       {:error, reason} ->
         {:stop, {:capture_open_failed, path, reason}}
@@ -169,6 +170,9 @@ defmodule Sandboxd.Capture do
   end
 
   @impl true
+  def handle_call({:append, _data}, _from, %{final: true} = state),
+    do: {:reply, {:error, :closed}, state}
+
   def handle_call({:append, data}, _from, state) do
     case :file.write(state.io, data) do
       :ok ->
@@ -240,16 +244,6 @@ defmodule Sandboxd.Capture do
     %{state | waiters: still_waiting}
   end
 
-  # A capture file that already exists (sandboxd restarted under the same
-  # sandbox) keeps its bytes: offsets must stay meaningful across our own
-  # restart, or the parent's persisted cursor points at the wrong byte.
-  defp existing_bytes(path) do
-    case File.stat(path) do
-      {:ok, %File.Stat{size: size}} -> size
-      {:error, _} -> 0
-    end
-  end
-
   # sobelow_skip ["Traversal.FileModule"]
   defp open_reader!(path, offset) do
     io = File.open!(path, [:read, :raw, :binary])
@@ -257,18 +251,22 @@ defmodule Sandboxd.Capture do
   end
 
   defp next_chunk({io, pos}, wait_ms) do
-    case :file.pread(io, pos, @read_chunk) do
-      {:ok, data} ->
-        {[data], {io, pos + byte_size(data)}}
+    # Only serve bytes acknowledged by the writer. EOF *inside* that range
+    # means data loss, not an idle stream that should be retried forever.
+    case await(pos, wait_ms) do
+      %{bytes: bytes} when bytes > pos ->
+        case :file.pread(io, pos, min(bytes - pos, @read_chunk)) do
+          {:ok, data} ->
+            {[data], {io, pos + byte_size(data)}}
 
-      :eof ->
-        case await(pos, wait_ms) do
-          %{bytes: bytes} when bytes > pos -> {[], {io, pos}}
-          %{final: true} -> {:halt, {io, pos}}
-          _ -> {:halt, {io, pos}}
+          :eof ->
+            raise File.Error, reason: :eio, action: "read truncated capture", path: path()
+
+          {:error, reason} ->
+            raise File.Error, reason: reason, action: "read capture", path: path()
         end
 
-      {:error, _reason} ->
+      _ ->
         {:halt, {io, pos}}
     end
   end

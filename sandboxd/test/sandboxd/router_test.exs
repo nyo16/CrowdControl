@@ -88,6 +88,52 @@ defmodule Sandboxd.RouterTest do
       assert %{status: 409} = post_json("/v1/exec", %{executable: "/bin/echo", args: ["two"]})
     end
 
+    test "caps a disconnected writer and replays only the committed prefix", %{capture_path: path} do
+      body = %{
+        executable: "/bin/sh",
+        args: ["-c", "printf abcdef; exec /bin/cat"],
+        max_stream_bytes: 4
+      }
+
+      assert %{status: 200} = post_json("/v1/exec", body)
+      await_final()
+
+      assert File.read!(path) == "abcd"
+
+      assert %{
+               "bytes" => 4,
+               "alive" => false,
+               "error" => "stream_too_large",
+               "exit_status" => nil
+             } =
+               json_body(get_authed("/v1/status"))
+
+      assert stream_body("/v1/stream?offset=2") == "cd"
+      assert %{status: 409} = post_json("/v1/exec", body)
+    end
+
+    test "the exact limit succeeds; invalid limits do not launch" do
+      body = %{executable: "/bin/echo", args: ["abc"]}
+
+      for bad <- [-1, false, "4", 1.5] do
+        assert %{status: 400} = post_json("/v1/exec", Map.put(body, :max_stream_bytes, bad))
+      end
+
+      assert %{status: 200} = post_json("/v1/exec", Map.put(body, :max_stream_bytes, 4))
+      await_final()
+
+      assert %{"exit_status" => 0, "bytes" => 4, "error" => nil} =
+               json_body(get_authed("/v1/status"))
+    end
+
+    test "a zero-byte cap permits no output" do
+      assert %{status: 200} =
+               post_json("/v1/exec", %{executable: "/bin/echo", max_stream_bytes: 0})
+
+      await_final()
+      assert %{"bytes" => 0, "error" => "stream_too_large"} = json_body(get_authed("/v1/status"))
+    end
+
     test "rejects a missing or non-string executable" do
       assert %{status: 400} = post_json("/v1/exec", %{args: ["x"]})
       assert %{status: 400} = post_json("/v1/exec", %{executable: 42})
@@ -154,6 +200,19 @@ defmodule Sandboxd.RouterTest do
       assert %{status: 400} = get_authed("/v1/stream?offset=1.5")
     end
 
+    test "a truncated capture reports an error instead of spinning or returning success", %{
+      capture_path: path
+    } do
+      assert %{status: 200} = post_json("/v1/exec", %{executable: "/bin/echo", args: ["hello"]})
+      await_final()
+      File.write!(path, "")
+
+      assert stream_body("/v1/stream") == ""
+
+      assert %{"exit_status" => nil, "error" => "capture_read_failed"} =
+               json_body(get_authed("/v1/status"))
+    end
+
     test "ends the response when the CLI exits mid-stream" do
       assert %{status: 200} = post_json("/v1/exec", %{executable: "/bin/cat", args: []})
 
@@ -174,7 +233,8 @@ defmodule Sandboxd.RouterTest do
     test "reports the pre-exec state" do
       body = get_authed("/v1/status") |> json_body()
 
-      assert body == %{"alive" => false, "exit_status" => nil, "bytes" => 0, "started" => false}
+      assert %{"alive" => false, "exit_status" => nil, "bytes" => 0, "started" => false} = body
+      assert "max_stream_bytes" in body["capabilities"]
     end
 
     test "reports bytes and the exit status after the CLI finishes" do

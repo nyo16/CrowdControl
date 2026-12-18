@@ -5,7 +5,7 @@ defmodule CrowdControl.FleetOptionsTest do
   use ExUnit.Case, async: true
 
   alias CrowdControl.Backend.Mock
-  alias CrowdControl.{Session, TestHelpers}
+  alias CrowdControl.{Session, Store, TestHelpers}
 
   def retry_execution_errors(result) do
     match?(
@@ -57,6 +57,202 @@ defmodule CrowdControl.FleetOptionsTest do
 
   defp provisions(ctl), do: Enum.count(Mock.calls(ctl), &(&1 == :provision))
 
+  describe "initial prompts" do
+    test "the same validation as send_prompt applies before provisioning" do
+      Process.flag(:trap_exit, true)
+      ctl = start_supervised!({Mock, events: []})
+      opts = session_opts(ctl, max_prompt_size: 2)
+
+      for prompt <- [nil, :not_text, "a\0", <<255>>] do
+        assert {:error, :invalid_prompt} = Session.start_link([prompt: prompt] ++ opts)
+      end
+
+      assert {:error, :invalid_prompt} = CrowdControl.run(nil, opts)
+      assert {:error, :prompt_too_large} = CrowdControl.run("éa", opts)
+
+      assert {:error, [{:error, :prompt_too_large}]} =
+               CrowdControl.run_many("éa", [opts])
+
+      assert Mock.calls(ctl) == []
+      {:ok, pid} = Session.start_link([prompt: "é"] ++ opts)
+      assert Session.current_turn(pid) == 1
+      assert {:error, :prompt_too_large} = Session.send_prompt(pid, "éa")
+      TestHelpers.stop_session(pid)
+    end
+
+    test "a failed initial write fails the start and tears down its checkpoint and sandbox" do
+      ctl = start_supervised!({Mock, fail: %{write: :pipe_closed}})
+
+      assert {:error, {:write_failed, :pipe_closed}} =
+               CrowdControl.run("go", session_opts(ctl, timeout: 500, retry: true))
+
+      assert [key] = Mock.destroyed(ctl)
+      assert :error = Store.get(key)
+      assert Enum.count(Mock.calls(ctl), &(&1 == :write)) == 1
+    end
+  end
+
+  describe "scoped collection" do
+    test "a caller's subscription and queued messages survive even on the same session" do
+      ctl = start_supervised!({Mock, events: []})
+      {:ok, pid} = Session.start_link(session_opts(ctl, prompt: "go", max_messages: 0))
+      :ok = Session.subscribe(pid)
+      other = self()
+      send(self(), {:crowd_control, other, {:exit, 0}})
+      send(self(), {:crowd_control, pid, {:error, :unrelated}})
+      answer(ctl, 1, ok(%{"result" => "real"}))
+      TestHelpers.wait_until(fn -> Session.get_status(pid) == :completed end)
+
+      assert [] = Session.get_messages(pid)
+      assert [{^pid, {:result, _, %{"result" => "real"}}}] = CrowdControl.collect([pid, pid], 500)
+      assert_received {:crowd_control, ^other, {:exit, 0}}
+      assert_received {:crowd_control, ^pid, {:error, :unrelated}}
+      assert_received {:crowd_control, ^pid, {:result, _, %{"turn" => 1}}}
+      refute_received {:crowd_control, ^pid, _}
+
+      :ok = Session.send_prompt(pid, "next")
+      assert {:timeout, []} = CrowdControl.collect([pid], 20)
+      answer(ctl, 2, ok())
+      assert_receive {:crowd_control, ^pid, {:result, _, %{"turn" => 2}}}, 2_000
+      TestHelpers.stop_session(pid)
+    end
+
+    test "late results cannot replace an evicted current turn or escape to a former collector" do
+      ctl = start_supervised!({Mock, events: []})
+      {:ok, pid} = Session.start_link(session_opts(ctl, prompt: "one", max_messages: 1))
+      :ok = Session.send_prompt(pid, "two")
+      [one, two] = prompts(ctl)
+
+      for uuid <- [two, one] do
+        GenServer.cast(pid, {:stdout_data, line(ok(%{"user_message_uuid" => uuid}))})
+      end
+
+      assert [{:result, _, %{"turn" => 1}}] = Session.get_messages(pid)
+      assert [{^pid, {:result, _, %{"turn" => 2}}}] = CrowdControl.collect([pid], 500)
+      :ok = Session.send_prompt(pid, "three")
+      GenServer.cast(pid, {:stdout_data, line(ok())})
+      assert :completed = Session.get_status(pid)
+      refute_received {_, ^pid, _}
+      assert {:monitored_by, owners} = Process.info(pid, :monitored_by)
+      refute self() in owners
+      TestHelpers.stop_session(pid)
+    end
+
+    test "a deadline can expire before registration without leaving a late subscription" do
+      ctl = start_supervised!({Mock, events: []})
+      {:ok, pid} = Session.start_link(session_opts(ctl, prompt: "go"))
+      :ok = :sys.suspend(pid)
+
+      try do
+        assert {:timeout, []} = CrowdControl.collect([pid], 20)
+      after
+        :sys.resume(pid)
+      end
+
+      GenServer.cast(pid, {:stdout_data, line(ok())})
+      assert :completed = Session.get_status(pid)
+      assert {:monitors, monitors} = Process.info(pid, :monitors)
+      refute {:process, self()} in monitors
+      refute_received {_, ^pid, _}
+      TestHelpers.stop_session(pid)
+    end
+
+    test "a killed collector is detached without disturbing another wait" do
+      ctl = start_supervised!({Mock, events: []})
+      {:ok, pid} = Session.start_link(session_opts(ctl, prompt: "go"))
+
+      [first, second] =
+        for _ <- 1..2, do: Task.async(fn -> CrowdControl.collect([pid], 5_000) end)
+
+      TestHelpers.wait_until(fn ->
+        {:monitors, monitors} = Process.info(pid, :monitors)
+        {:process, first.pid} in monitors and {:process, second.pid} in monitors
+      end)
+
+      Task.shutdown(first, :brutal_kill)
+      answer(ctl, 1, ok())
+      assert [{^pid, {:result, _, %{"turn" => 1}}}] = Task.await(second)
+
+      TestHelpers.wait_until(fn ->
+        {:monitors, monitors} = Process.info(pid, :monitors)
+        {:process, first.pid} not in monitors and {:process, second.pid} not in monitors
+      end)
+
+      TestHelpers.stop_session(pid)
+    end
+
+    test "independent collectors drop sessions dead before and during a wait" do
+      ctl = start_supervised!({Mock, events: []})
+      {:ok, pid} = Session.start_link(session_opts(ctl, prompt: "go"))
+      runs = for _ <- 1..2, do: Task.async(fn -> CrowdControl.collect([pid], 10_000) end)
+
+      TestHelpers.wait_until(fn ->
+        {:monitored_by, owners} = Process.info(pid, :monitored_by)
+        Enum.all?(runs, &(&1.pid in owners))
+      end)
+
+      ref = Process.monitor(pid)
+      Session.stop(pid)
+      for run <- runs, do: assert([] == Task.await(run, 2_000))
+      assert [] == CrowdControl.collect([pid], 500)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+    end
+
+    test "run and run_many keep fast results without history and leave other events alone" do
+      events = [{:stdout_data, line(ok())}, :eof]
+      other = self()
+
+      for mode <- [:one, :many] do
+        ctl = start_supervised!({Mock, events: events})
+        opts = session_opts(ctl, max_messages: 0)
+        send(self(), {:crowd_control, other, {:result, "success", %{}}})
+
+        case mode do
+          :one ->
+            assert {:result, _, %{"turn" => 1}} = CrowdControl.run("go", opts)
+
+          :many ->
+            assert [{_, {:result, _, %{"turn" => 1}}}] = CrowdControl.run_many("go", [opts])
+        end
+
+        assert_received {:crowd_control, ^other, {:result, "success", %{}}}
+        refute_received {:crowd_control, _, _}
+        refute_received {_, _, {:exit, _}}
+        refute_received {_, _, {:result, _, _}}
+      end
+    end
+
+    @tag :capture_log
+    test "an abrupt session death wakes both single and fleet runs without a terminal frame" do
+      for mode <- [:one, :many] do
+        ctl = start_supervised!({Mock, events: []})
+        opts = session_opts(ctl, timeout: :infinity)
+
+        run =
+          Task.async(fn ->
+            case mode do
+              :one -> CrowdControl.run("go", opts)
+              :many -> CrowdControl.run_many("go", [opts])
+            end
+          end)
+
+        TestHelpers.wait_until(fn -> prompts(ctl) != [] end)
+        %{key: key} = Enum.find(Store.all(), &match?(%{handle: %Mock{ctl: ^ctl}}, &1))
+        on_exit(fn -> Store.delete(key) end)
+        [{pid, _}] = Registry.lookup(CrowdControl.SessionRegistry, key)
+
+        TestHelpers.wait_until(fn ->
+          {:monitored_by, owners} = Process.info(pid, :monitored_by)
+          run.pid in owners
+        end)
+
+        Process.exit(pid, :kill)
+        expected = if mode == :one, do: {:error, :session_exited}, else: []
+        assert Task.await(run, 2_000) == expected
+      end
+    end
+  end
+
   describe "run/2 :retry" do
     test "an overloaded result is re-sent into the same session, then succeeds" do
       ctl = start_supervised!({Mock, events: []})
@@ -74,6 +270,18 @@ defmodule CrowdControl.FleetOptionsTest do
 
       assert length(prompts(ctl)) == 2
       assert provisions(ctl) == 1
+    end
+
+    test "a late first answer cannot satisfy a retry with history disabled" do
+      ctl = start_supervised!({Mock, events: []})
+      opts = session_opts(ctl, max_messages: 0, retry: [base_delay_ms: 0])
+      run = Task.async(fn -> CrowdControl.run("hi", opts) end)
+
+      answer(ctl, 1, overloaded())
+      late = ok(%{"user_message_uuid" => hd(prompts(ctl)), "result" => "stale"})
+      answer(ctl, 2, ok(%{"result" => "fresh"}), [late])
+
+      assert {:result, _, %{"result" => "fresh", "turn" => 2}} = Task.await(run)
     end
 
     test "a turn that ran tools is not re-sent" do
@@ -186,6 +394,7 @@ defmodule CrowdControl.FleetOptionsTest do
       run =
         Task.async(fn ->
           CrowdControl.run_many("hi", [session_opts(a), session_opts(b)],
+            round_timeout: :infinity,
             retry: [base_delay_ms: 10]
           )
         end)
@@ -201,7 +410,15 @@ defmodule CrowdControl.FleetOptionsTest do
       assert length(prompts(b)) == 1
     end
 
-    test "the third argument takes only :retry and :budget_usd" do
+    test "collection deadlines are independent from session options" do
+      ctl = start_supervised!({Mock, []})
+      assert {:timeout, []} = CrowdControl.run_many("hi", [session_opts(ctl)], round_timeout: 1)
+      assert Mock.destroy_count(ctl) == 1
+
+      assert_raise ArgumentError, ~r/:round_timeout/, fn ->
+        CrowdControl.run_many("hi", [], round_timeout: -1)
+      end
+
       assert_raise ArgumentError, fn -> CrowdControl.run_many("hi", [], timeout: 5) end
 
       assert_raise ArgumentError, ~r/:budget_usd/, fn ->
@@ -256,14 +473,20 @@ defmodule CrowdControl.FleetOptionsTest do
     test "a forged negative cost cannot offset the others' spend" do
       [{c1, p1}, {c2, p2}, {_c3, p3}] = started(3)
 
-      # p1's forged result is in its history before collect/3 starts, and
-      # collect/3 subscribes to p1 before p2, so it is counted first: the two
-      # mock readers are separate processes, and their order is not guaranteed.
+      # The subscriptions run independently. Wait for p1 to replay its forged
+      # result before p2 answers, so the negative cost is counted first.
       answer(c1, 1, ok(%{"total_cost_usd" => -1.0e12}))
       Session.subscribe(p1)
       assert_receive {:crowd_control, ^p1, {:result, _, _}}, 2_000
 
       collect = Task.async(fn -> CrowdControl.collect([p1, p2, p3], 5_000, budget_usd: 1.0) end)
+
+      TestHelpers.wait_until(fn ->
+        {:monitors, monitors} = Process.info(p1, :monitors)
+        {:process, collect.pid} in monitors
+      end)
+
+      Session.get_status(p1)
       answer(c2, 1, ok(%{"total_cost_usd" => 1.2}))
 
       assert {:budget_exceeded, [{^p1, _}, {^p2, _}]} = Task.await(collect, 10_000)

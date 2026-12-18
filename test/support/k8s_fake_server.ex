@@ -38,6 +38,7 @@ defmodule CrowdControl.K8sFakeServer do
   #   * `:subprotocol` -- echoed back in `sec-websocket-protocol` on a 101.
   #   * `:frames` -- sent after the upgrade, in order. `{:stdout, data}`,
   #     `{:stderr, data}` and `{:status, data}` are v4 channels 1, 2 and 3;
+  #     `{:await, pid}` waits for the test to release the next frame;
   #     `{:sleep, ms}` spaces frames out so a following `:abort` cannot land in
   #     the same `Mint.WebSocket.stream/2` call (kubereq's
   #     `Connect.handle_info/2` discards buffered responses alongside a
@@ -45,6 +46,7 @@ defmodule CrowdControl.K8sFakeServer do
   #   * `:finish` -- `:close` (default) sends a 1000 close frame; `:abort` drops
   #     the TCP connection with no close frame, which the client sees as
   #     `%Mint.TransportError{reason: :closed}`.
+  #     `:hold` waits for the client to close an idle stream.
   #
   #     {:ok, server} = start_supervised({K8sFakeServer, scripts: [[status: 404]]})
   #     API.open_exec(K8sFakeServer.config(server), "cc-x", ["true"], self())
@@ -68,12 +70,13 @@ defmodule CrowdControl.K8sFakeServer do
   @type frame ::
           {:stdout | :stderr | :status, binary()}
           | {:sleep, non_neg_integer()}
+          | {:await, pid()}
 
   @type script :: [
           status: pos_integer(),
           subprotocol: String.t(),
           frames: [frame()],
-          finish: :close | :abort
+          finish: :close | :abort | :hold
         ]
 
   @doc """
@@ -258,6 +261,16 @@ defmodule CrowdControl.K8sFakeServer do
 
   defp send_frame(_socket, {:sleep, ms}), do: Process.sleep(ms)
 
+  defp send_frame(_socket, {:await, test}) do
+    send(test, {:paused, self()})
+
+    receive do
+      :resume -> :ok
+    after
+      5_000 -> exit(:frame_timeout)
+    end
+  end
+
   defp send_frame(socket, {stream, payload}) do
     :ssl.send(socket, binary_frame(<<channel(stream)>> <> payload))
   end
@@ -287,6 +300,11 @@ defmodule CrowdControl.K8sFakeServer do
   end
 
   defp finish(socket, :abort), do: :ssl.close(socket)
+
+  defp finish(socket, :hold) do
+    :ssl.recv(socket, 0, 5_000)
+    :ssl.close(socket)
+  end
 
   # `pods/exec` carries every parameter in the query string, so the head is the
   # whole request and there is never a body to read.

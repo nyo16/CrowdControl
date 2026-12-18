@@ -5,7 +5,7 @@ defmodule CrowdControl.ReaperTest do
   alias CrowdControl.Backend.Mock
   alias CrowdControl.Backend.Sandboxd
   alias CrowdControl.Provider
-  alias CrowdControl.{Reaper, Store, TestHelpers}
+  alias CrowdControl.{Reaper, Session, Store, TestHelpers}
 
   setup do
     # Isolate each test: clear anything a previous one left behind.
@@ -129,7 +129,18 @@ defmodule CrowdControl.ReaperTest do
 
     def reconnect(handle) do
       send(handle.test, {:reconnected, handle.session_key})
-      adapter = fn req -> {req, Req.Response.new(status: 200, body: "")} end
+
+      adapter = fn req ->
+        body =
+          if req.url.path == "/v1/status" do
+            send(handle.test, {:resume_status, handle.session_key})
+            %{"started" => true, "alive" => true, "exit_status" => nil, "bytes" => 0}
+          else
+            ""
+          end
+
+        {req, Req.Response.new(status: 200, body: body)}
+      end
 
       {:ok, handle,
        %CrowdControl.Provider.Endpoint{
@@ -259,6 +270,7 @@ defmodule CrowdControl.ReaperTest do
       reaper = start_reaper(backends: [docker, other], supervisor: start_sup())
       assert %{reattached: 1, destroyed: 0, pruned: 0} = Reaper.sweep(reaper)
       assert_received {:reconnected, "recoverable"}
+      assert_received {:resume_status, "recoverable"}
       refute_received {:released, _}
     end
 
@@ -298,7 +310,7 @@ defmodule CrowdControl.ReaperTest do
     end
 
     test "a backend that raises is skipped, not treated as empty" do
-      ctl = start_supervised!({Mock, events: [], fail: %{list_live: :boom}})
+      ctl = start_supervised!({Mock, fail: %{list_live: {:raise, "inventory unavailable"}}})
       store_record("k-survives-raise")
 
       reaper = start_mock_reaper(ctl)
@@ -306,12 +318,28 @@ defmodule CrowdControl.ReaperTest do
       assert %{skipped: 1, destroyed: 0, pruned: 0} = Reaper.sweep(reaper)
       assert {:ok, _} = Store.get("k-survives-raise")
     end
+
+    test "a failed sibling listing cannot authorize stale pruning or live-only recovery" do
+      good = start_supervised!({Mock, []})
+      down = start_supervised!({Mock, fail: %{list_live: :unreachable}})
+      store_record("legacy")
+      store_record("unlisted", handle: handle(down, "unlisted"))
+      Mock.set_live(good, [handle(good, "legacy")])
+
+      reaper =
+        start_reaper(backends: [{Mock, mock: good}, {Mock, mock: down}], supervisor: start_sup())
+
+      assert %{skipped: 1, reattached: 0, pruned: 0, destroyed: 0} = Reaper.sweep(reaper)
+      assert {:ok, _} = Store.get("unlisted")
+      assert {:ok, _} = Store.get("legacy")
+      assert Mock.destroyed(down) == []
+      assert Mock.destroyed(good) == []
+    end
   end
 
   defmodule StubListBackend do
     @moduledoc false
-    # Returns real Docker handles (which DO carry :owner) so the local owner
-    # re-check in destroy_orphans/5 can be exercised without a daemon.
+    # Control discovery and teardown at deterministic points in the sweep.
     # Defined BEFORE its use: a nested defmodule only creates its implicit alias
     # from the definition point onward, and referencing it earlier resolves to a
     # missing top-level module — which the reaper's fail-open path would swallow,
@@ -326,13 +354,134 @@ defmodule CrowdControl.ReaperTest do
     def await_exit(_, _), do: {:ok, 0}
     def alive?(_), do: true
     def reattach(h, _), do: {:ok, h}
-    def destroy(_), do: raise("destroy/1 must not be called for a foreign-owned handle")
+    def destroy(%{on_destroy: fun}), do: fun.()
+    def destroy(_), do: raise("destroy/1 must not be called for a protected handle")
     def list_live(opts), do: {:ok, Keyword.get(opts, :live, [])}
+
+    def list_inventory(opts) do
+      {:ok, live} = list_live(opts)
+      if on_list = opts[:on_list], do: on_list.()
+      {:ok, live, Keyword.get(opts, :match, &{:ok, &1})}
+    end
+  end
+
+  describe "reconciliation races" do
+    defp pause(test, step) do
+      send(test, {step, self()})
+
+      receive do
+        :resume -> :ok
+      after
+        5_000 -> raise "test did not release #{step}"
+      end
+    end
+
+    test "a checkpoint created or advanced during discovery is not stale" do
+      key = "advanced"
+      record = store_record(key, backend: StubListBackend, handle: %{session_key: key})
+      test = self()
+      backend = {StubListBackend, on_list: fn -> pause(test, :listed) end}
+      reaper = start_reaper(backends: [backend])
+
+      sweep = Task.async(fn -> Reaper.sweep(reaper) end)
+      assert_receive {:listed, ^reaper}, 1_000
+      new = store_record("new", backend: StubListBackend, handle: %{session_key: "new"})
+      advanced = %{record | byte_offset: 42}
+      :ok = Store.put(key, advanced)
+      send(reaper, :resume)
+
+      assert %{pruned: 0, destroyed: 0, skipped: 0} = Task.await(sweep)
+      assert {:ok, ^new} = Store.get("new")
+      assert {:ok, ^advanced} = Store.get(key)
+    end
+
+    test "a live key cannot be recovered against a different owner's replacement record" do
+      key = "reassigned"
+      handle = %{session_key: key}
+      original = store_record(key, backend: StubListBackend, handle: handle)
+      replacement = %{original | owner: "other-owner"}
+      backend = {StubListBackend, live: [handle], on_list: fn -> Store.put(key, replacement) end}
+      reaper = start_reaper(backends: [backend], supervisor: start_sup())
+
+      assert %{reattached: 0, destroyed: 0, pruned: 0, skipped: 0} = Reaper.sweep(reaper)
+      assert {:ok, ^replacement} = Store.get(key)
+      refute Session.attached?(key)
+    end
+
+    test "a session that attaches while matching a stale candidate wins the key" do
+      key = "competing"
+      test = self()
+
+      on_destroy = fn ->
+        send(test, :destroyed)
+        :ok
+      end
+
+      handle = %{session_key: key, on_destroy: on_destroy}
+      record = store_record(key, backend: StubListBackend, handle: handle)
+
+      matcher = fn handle ->
+        pause(test, :matching)
+        {:ok, handle}
+      end
+
+      reaper = start_reaper(backends: [{StubListBackend, match: matcher}])
+      sweep = Task.async(fn -> Reaper.sweep(reaper) end)
+      assert_receive {:matching, ^reaper}, 1_000
+      assert {:ok, pid} = Session.start_reattached(record)
+      send(reaper, :resume)
+
+      assert %{pruned: 0, skipped: 0} = Task.await(sweep)
+      assert {:ok, ^record} = Store.get(key)
+      refute_received :destroyed
+      TestHelpers.stop_session(pid)
+    end
+
+    test "the key stays claimed throughout orphan destruction and stale pruning" do
+      for kind <- [:orphan, :stale] do
+        key = Atom.to_string(kind)
+        test = self()
+        handle = %{session_key: key, on_destroy: fn -> pause(test, :destroying) end}
+        record = Store.build(key: key, backend: StubListBackend, handle: handle)
+
+        live =
+          case kind do
+            :orphan ->
+              [handle]
+
+            :stale ->
+              :ok = Store.put(key, record)
+              []
+          end
+
+        reaper = start_reaper(backends: [{StubListBackend, live: live}])
+        sweep = Task.async(fn -> Reaper.sweep(reaper) end)
+        assert_receive {:destroying, ^reaper}, 1_000
+        assert {:error, {:already_started, ^reaper}} = Session.start_reattached(record)
+        send(reaper, :resume)
+
+        counts = Task.await(sweep)
+        assert {counts.destroyed, counts.pruned} == if(kind == :orphan, do: {1, 0}, else: {0, 1})
+        refute Session.attached?(key)
+        assert :error = Store.get(key)
+      end
+    end
+
+    test "a matcher cannot redirect destruction to another session or owner", %{owner: owner} do
+      for field <- [:session_key, :owner] do
+        key = Atom.to_string(field)
+        handle = %{session_key: key, owner: owner}
+        stored = store_record(key, backend: StubListBackend, handle: handle)
+        matcher = fn original -> {:ok, Map.put(original, field, "other")} end
+        reaper = start_reaper(backends: [{StubListBackend, match: matcher}])
+
+        assert %{pruned: 0, skipped: 0} = Reaper.sweep(reaper)
+        assert {:ok, ^stored} = Store.get(key)
+      end
+    end
   end
 
   describe "owner alignment between label, record, and filter" do
-    alias CrowdControl.Session
-
     test "a record written by a real Session carries the backend's owner, not the node name" do
       # THE regression test for the reaper-destroys-live-sandboxes blocker.
       #
@@ -477,7 +626,7 @@ defmodule CrowdControl.ReaperTest do
 
       def list_live(opts), do: {:ok, Keyword.get(opts, :live, [])}
 
-      # Age comes straight off the struct so the test controls it exactly.
+      def age_ms(%__MODULE__{age: age}) when is_function(age, 0), do: age.()
       def age_ms(%__MODULE__{age: age}), do: age
     end
 
@@ -487,6 +636,22 @@ defmodule CrowdControl.ReaperTest do
       # unregistering would raise.
       Process.register(self(), :reaper_grace_test)
       :ok
+    end
+
+    test "a checkpoint written during the age check protects a would-be orphan" do
+      key = "checkpointed"
+
+      age = fn ->
+        store_record(key, backend: YoungBackend, handle: %YoungBackend{session_key: key})
+        60_000
+      end
+
+      live = %YoungBackend{session_key: key, age: age}
+      reaper = start_reaper(backends: [{YoungBackend, live: [live]}], reap_grace_ms: 60_000)
+      assert %{destroyed: 0, skipped: 0} = Reaper.sweep(reaper)
+      assert {:ok, _} = Store.get(key)
+      refute_received {:destroyed, ^key}
+      refute Session.attached?(key)
     end
 
     test "a container younger than the grace window is left alone" do
@@ -656,6 +821,33 @@ defmodule CrowdControl.ReaperTest do
   end
 
   describe "configuration" do
+    test "boot and manual sweeps leave just one periodic sweep due" do
+      ctl = start_supervised!({Mock, []})
+      Mock.set_live(ctl, [handle(ctl, "boot")])
+
+      reaper =
+        start_supervised!(
+          {Reaper, name: nil, backends: [{Mock, mock: ctl}], sweep_interval: 60_000}
+        )
+
+      %{timer: timer} = :sys.get_state(reaper)
+      assert Mock.destroyed(ctl) == ["boot"]
+
+      Mock.set_live(ctl, [handle(ctl, "manual")])
+      assert %{destroyed: 1} = Reaper.sweep(reaper)
+
+      # Deliver the timer ourselves, twice. Only the outstanding timeout may
+      # start a sweep; a duplicate must not spawn a second recurring chain.
+      assert is_integer(Process.cancel_timer(timer))
+      Mock.set_live(ctl, [handle(ctl, "periodic")])
+      send(reaper, {:timeout, timer, :sweep})
+      send(reaper, {:timeout, timer, :sweep})
+      %{timer: next} = :sys.get_state(reaper)
+
+      assert is_integer(Process.read_timer(next))
+      assert Mock.destroyed(ctl) == ["boot", "manual", "periodic"]
+    end
+
     test "with no backends configured it starts and does nothing" do
       reaper = start_reaper(backends: [], supervisor: start_sup())
 

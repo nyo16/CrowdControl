@@ -231,9 +231,9 @@ image that has `sh` and `tail`.
 Both the container and its private bridge network are named `cc-sbx-<session_key>`,
 derived rather than random so that a crashed run's resources are found and cleaned
 rather than orphaned under a name nothing knows. A `409` from
-`POST /networks/create` is treated as success: a network left behind by a crashed
-run has the same name, the same labels and the same posture, and `release/1`
-removes it either way.
+`POST /networks/create` fails acquisition. The name proves neither ownership nor
+network isolation. Docker and Compose attach to the new network by ID and never
+reuse a conflicting bridge.
 
 ### It does not block egress, and it cannot
 
@@ -551,7 +551,10 @@ the shape Kubernetes shares), mount targets, network memberships, `:files`
 destinations, the capture mount, `:ready` specs, proxy wiring, service ordering,
 and last the two read-only requests, the image inspection and the Docker version
 floor — and only then creates the networks, the volumes, and the containers in
-dependency order.
+dependency order. Both Docker providers require `:sandboxd_secret` before
+creating any resources. Compose refuses pre-existing named volumes, even when
+the daemon returns `201`. A failed launch rolls back only resources created
+by that attempt, never everything sharing its project or session key.
 
 **`:files`** are staged between `POST /containers/create` and `start` with
 `PUT /containers/{id}/archive`: an in-memory `:erl_tar` archive carrying each
@@ -770,15 +773,13 @@ architecture — an OTP release must run on the glibc and CPU it was built for.
 
 ### A leaked spot VM bills forever, so it is defended twice
 
-**Locally:** every failure on the acquire path destroys the instance before
-returning, *including* a failed `instances.insert`. That last case is not
-belt-and-braces: `insert_and_wait` also fails when the *operation poll* timed out,
-and that happens with a VM already created and billing. A delete of something that
-never existed is a `404`, i.e. success, so the rollback is safe on every insert
-failure — one extra API call on a path that is already failing. The instance name is
-derived from the session key (`cc-sbx-<session_key>`, validated against RFC 1035)
-*before* the insert, so the rollback can always name the VM. Determinism buys a
-third thing: a duplicate acquire is a `409` rather than two live, billed instances.
+**Locally:** once the instance has been created, a failed acquire rolls it back.
+The name is derived from the session key (`cc-sbx-<session_key>`, validated against
+RFC 1035), so a duplicate acquire gets a `409` without deleting the existing VM.
+An operation poll can time out after a VM starts billing. When the insert outcome
+is uncertain, the provider reads the instance and only deletes it if it carries
+the unique marker from this attempt. If ownership cannot be confirmed, the
+server-side deadline remains the backstop.
 
 **Server-side:** `scheduling.maxRunDuration` plus spot's
 `instanceTerminationAction: DELETE` needs no BEAM at all. If this node dies
@@ -999,9 +1000,11 @@ Services (their ClusterIPs read back) → service Pods → one shared
 `:provision_timeout` for every service Pod's readiness → under `network: :deny_all`,
 a re-check that `<pod>-deny-all` still exists (`{:k8s, {:policy_missing, name}}`
 if not) → the sandbox Pod. A service that never becomes ready is
-`{:error, {:k8s, {:service_not_ready, {name, reason}}}}`. Any failure runs
-`destroy/1`, which derives every object name from the sandbox Pod's
-`crowd_control.services` annotation and deletes each, 404 being success; with a
+`{:error, {:k8s, {:service_not_ready, {name, reason}}}}`. A name conflict
+fails provisioning, including a conflict on a managed NetworkPolicy. Rollback
+only deletes objects created by this attempt, matching both kind and name.
+For a live session `destroy/1` can reconstruct the objects from the sandbox
+Pod's `crowd_control.services` annotation. A 404 counts as success; with a
 drained `:pod` sidecar it deletes with a grace of `drain + shutdown_limit + 5`
 seconds and the sidecar carries a `preStop` sleep (Kubernetes 1.30). A drained Pod
 keeps running through its grace, so `destroy/1` waits for it to be gone (grace plus

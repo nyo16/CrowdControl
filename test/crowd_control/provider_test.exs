@@ -101,6 +101,20 @@ defmodule CrowdControl.ProviderTest do
       assert_raise ArgumentError, ~r/:sandboxd_secret is not configured/, fn ->
         Provider.token("aaaa")
       end
+
+      opts = [
+        session_key: "aaaa",
+        image: "sandbox:dev",
+        req_adapter: fn _ -> flunk("provider contacted Docker before validating the secret") end
+      ]
+
+      assert_raise ArgumentError, ~r/:sandboxd_secret is not configured/, fn ->
+        Provider.Docker.acquire([egress: :no_nat] ++ opts)
+      end
+
+      assert_raise ArgumentError, ~r/:sandboxd_secret is not configured/, fn ->
+        Provider.Compose.acquire(opts)
+      end
     end
   end
 
