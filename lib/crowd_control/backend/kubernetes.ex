@@ -667,7 +667,12 @@ defmodule CrowdControl.Backend.Kubernetes do
     timeout = handle.config[:provision_timeout] || @default_provision_timeout
     deadline = System.monotonic_time(:millisecond) + timeout
 
-    each_ok(services, &await_service(handle, &1, deadline))
+    Enum.reduce_while(services, :ok, fn service, :ok ->
+      case await_service(handle, service, deadline) do
+        :ok -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
   end
 
   # Same shape as `await_running/1`: the watch only reports "settled", and the
@@ -720,16 +725,6 @@ defmodule CrowdControl.Backend.Kubernetes do
     |> get_in(["status", "conditions"])
     |> List.wrap()
     |> Enum.any?(&(&1["type"] == "Ready" and &1["status"] == "True"))
-  end
-
-  defp each_ok(items, fun) do
-    Enum.reduce_while(items, :ok, fn item, :ok ->
-      case fun.(item) do
-        :ok -> {:cont, :ok}
-        {:ok, _value} -> {:cont, :ok}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
   end
 
   @doc false

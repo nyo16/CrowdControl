@@ -251,6 +251,21 @@ defmodule CrowdControl.StoreTest do
 
   describe "Store.DETS durability" do
     @tag :tmp_dir
+    test "rejects a symlink without changing its target", %{tmp_dir: dir} do
+      target = Path.join(dir, "other")
+      path = Path.join(dir, "sessions.dets")
+      File.write!(target, "untouched")
+      File.chmod!(target, 0o640)
+      File.ln_s!(target, path)
+
+      assert {:error, {{:dets_open_failed, ^path, :not_regular}, _}} =
+               start_supervised({DETS, path: path})
+
+      assert mode(target) == 0o640
+      assert File.read!(target) == "untouched"
+    end
+
+    @tag :tmp_dir
     test "only new directories are private and an existing table is locked down", %{tmp_dir: dir} do
       File.chmod!(dir, 0o750)
       path = Path.join(dir, "sessions.dets")

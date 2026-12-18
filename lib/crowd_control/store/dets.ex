@@ -46,9 +46,9 @@ defmodule CrowdControl.Store.DETS do
     # name unopened until migration finishes, including on a supervisor restart:
     # a concurrent checkpoint must never be overwritten by an older cursor.
     with :ok <- ensure_directory(Path.dirname(path)),
-         :ok <- restrict_existing(path),
+         :ok <- restrict_table(path, :before_open),
          {:ok, private} <- :dets.open_file(make_ref(), args),
-         :ok <- File.chmod(path, 0o600),
+         :ok <- restrict_table(path, :after_open),
          :ok <- scrub_existing(private, :dets.first(private)),
          :ok <- :dets.close(private),
          {:ok, @table} <- :dets.open_file(@table, args) do
@@ -136,14 +136,14 @@ defmodule CrowdControl.Store.DETS do
     end
   end
 
-  # Restrict an old table before DETS can repair it. A new table is empty
-  # until chmod succeeds and migration has completed.
+  # Restrict an old table before DETS can repair it. Recheck the configured
+  # path after opening: the table must now exist and be a regular file.
   # sobelow_skip ["Traversal.FileModule"]
-  defp restrict_existing(path) do
+  defp restrict_table(path, phase) do
     case File.lstat(path) do
       {:ok, %{type: :regular}} -> File.chmod(path, 0o600)
       {:ok, _} -> {:error, :not_regular}
-      {:error, :enoent} -> :ok
+      {:error, :enoent} when phase == :before_open -> :ok
       error -> error
     end
   end
