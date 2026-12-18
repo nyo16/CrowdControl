@@ -186,6 +186,7 @@ defmodule CrowdControl.FleetOptionsTest do
       run =
         Task.async(fn ->
           CrowdControl.run_many("hi", [session_opts(a), session_opts(b)],
+            round_timeout: :infinity,
             retry: [base_delay_ms: 10]
           )
         end)
@@ -201,7 +202,15 @@ defmodule CrowdControl.FleetOptionsTest do
       assert length(prompts(b)) == 1
     end
 
-    test "the third argument takes only :retry and :budget_usd" do
+    test "collection deadlines are independent from session options" do
+      ctl = start_supervised!({Mock, []})
+      assert {:timeout, []} = CrowdControl.run_many("hi", [session_opts(ctl)], round_timeout: 1)
+      assert Mock.destroy_count(ctl) == 1
+
+      assert_raise ArgumentError, ~r/:round_timeout/, fn ->
+        CrowdControl.run_many("hi", [], round_timeout: -1)
+      end
+
       assert_raise ArgumentError, fn -> CrowdControl.run_many("hi", [], timeout: 5) end
 
       assert_raise ArgumentError, ~r/:budget_usd/, fn ->

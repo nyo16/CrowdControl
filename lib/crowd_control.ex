@@ -10,7 +10,7 @@ defmodule CrowdControl do
   `CrowdControl.Agent.Omp` (omp) for the full list of session options.
   """
 
-  alias CrowdControl.{Backend, RateLimit, Result, Retry, Session, Telemetry}
+  alias CrowdControl.{Backend, Fleet, RateLimit, Result, Retry, Session, Telemetry}
   alias CrowdControl.Session.Control
 
   defmodule Seen do
@@ -65,11 +65,6 @@ defmodule CrowdControl do
     end
   end
 
-  # Per-session start ceiling for `start_sessions/1`. Without a finite timeout,
-  # `on_timeout: :kill_task` is dead code and a wedged start blocks the stream
-  # forever. A killed start normalizes to `{:error, {:task_exit, _}}`.
-  @start_timeout 30_000
-
   # Slack on top of a run's turn timeout and interrupt grace before `run/2`
   # gives up on a session that never reported its own expiry (a wedged
   # session): enough for the expiry's teardown and broadcast to land.
@@ -86,15 +81,15 @@ defmodule CrowdControl do
 
   Additional option:
     * `:prompt` - initial prompt to send after the CLI starts
+    * `:start_timeout` - provisioning and handshake deadline in milliseconds
+      (default 900_000), separate from the turn `:timeout`. A backend still
+      provisioning at expiry cleans up when it returns, without sending a prompt.
   """
   @spec start_session(opts()) :: {:ok, session()} | {:error, term()}
   def start_session(opts \\ []) do
-    case DynamicSupervisor.start_child(CrowdControl.SessionSupervisor, {Session, opts}) do
-      {:ok, pid} -> {:ok, pid}
-      {:ok, pid, _info} -> {:ok, pid}
-      :ignore -> {:error, :ignore}
-      {:error, :max_children} -> {:error, :max_sessions_reached}
-      {:error, reason} -> {:error, reason}
+    case Fleet.start([opts]) do
+      {:ok, [pid]} -> {:ok, pid}
+      {:error, [error]} -> error
     end
   end
 
@@ -113,37 +108,15 @@ defmodule CrowdControl do
   Takes a list of option keyword lists. Returns `{:ok, pids}` if every
   session started, or `{:error, errors}` listing the failing entries.
 
-  Concurrency is clamped to the configured `:max_sessions` cap.
+  Provisioning is concurrent up to the configured `:max_sessions` cap.
+  Each session can set `:start_timeout` as in `start_session/1`. Initial prompts
+  are withheld until all backends have started. A failure during prompt delivery
+  cannot undo prompts that have already been written.
   """
   @spec start_sessions([opts()]) :: {:ok, [session()]} | {:error, [term()]}
   def start_sessions([]), do: {:ok, []}
 
-  def start_sessions(opts_list) when is_list(opts_list) do
-    cap = Application.get_env(:crowd_control, :max_sessions, 50)
-    concurrency = max(1, min(length(opts_list), cap))
-
-    results =
-      opts_list
-      |> Task.async_stream(&start_session/1,
-        max_concurrency: concurrency,
-        on_timeout: :kill_task,
-        timeout: @start_timeout
-      )
-      |> Enum.map(&normalize_task_result/1)
-
-    errors = Enum.filter(results, &match?({:error, _}, &1))
-
-    if errors == [] do
-      {:ok, Enum.map(results, fn {:ok, pid} -> pid end)}
-    else
-      stop_all(for {:ok, pid} <- results, do: pid)
-      {:error, errors}
-    end
-  end
-
-  defp normalize_task_result({:ok, {:ok, pid}}), do: {:ok, pid}
-  defp normalize_task_result({:ok, {:error, reason}}), do: {:error, reason}
-  defp normalize_task_result({:exit, reason}), do: {:error, {:task_exit, reason}}
+  def start_sessions(opts_list) when is_list(opts_list), do: Fleet.start(opts_list)
 
   @doc "Send the same prompt to all sessions."
   @spec broadcast([session()], binary()) :: :ok
@@ -235,7 +208,10 @@ defmodule CrowdControl do
     do: {:done, seen}
 
   defp collect_from(waiting, deadline, budget, seen) do
-    wait = max(deadline - System.monotonic_time(:millisecond), 0)
+    wait =
+      if deadline == :infinity,
+        do: :infinity,
+        else: max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
       {:crowd_control, pid, {:result, _, map} = msg}
@@ -442,6 +418,9 @@ defmodule CrowdControl do
 
   ## Options
 
+    * `:round_timeout` - maximum collection time in milliseconds for each
+      round (default 60_000), independent of each session's startup and turn
+      deadlines. Use `:infinity` to rely only on the session deadlines.
     * `:retry` - as for `run/2`, in rounds: once every session has answered,
       the ones with a retryable result are re-sent the prompt together after
       one delay, the longest any of them needs, and only they are waited for
@@ -457,7 +436,13 @@ defmodule CrowdControl do
           | {:budget_exceeded, [{session(), result_message()}]}
           | {:error, term()}
   def run_many(prompt, opts_list, opts \\ []) do
-    opts = Keyword.validate!(opts, [:retry, :budget_usd])
+    opts = Keyword.validate!(opts, [:retry, :budget_usd, :round_timeout])
+    round_timeout = Keyword.get(opts, :round_timeout, 60_000)
+
+    unless round_timeout == :infinity or (is_integer(round_timeout) and round_timeout > 0) do
+      raise ArgumentError, ":round_timeout must be a positive integer or :infinity"
+    end
+
     retry = Retry.new!(opts[:retry])
     budget = budget!(opts)
     opts_list = Enum.map(opts_list, &Keyword.put(&1, :prompt, prompt))
@@ -467,7 +452,8 @@ defmodule CrowdControl do
         waiting = Map.new(sessions, &{&1, current_turn(&1)})
         Enum.each(sessions, &Session.subscribe/1)
 
-        {status, seen} = run_round(waiting, prompt, retry, budget, 0, %Seen{})
+        policy = %{retry: retry, budget: budget, timeout: round_timeout}
+        {status, seen} = run_round(waiting, prompt, policy, 0, %Seen{})
         outcome(status, seen, sessions)
       after
         stop_all(sessions)
@@ -475,15 +461,18 @@ defmodule CrowdControl do
     end
   end
 
-  defp run_round(waiting, prompt, retry, budget, attempt, seen) do
-    deadline = System.monotonic_time(:millisecond) + 60_000
+  defp run_round(waiting, prompt, policy, attempt, seen) do
+    deadline =
+      if policy.timeout == :infinity,
+        do: :infinity,
+        else: System.monotonic_time(:millisecond) + policy.timeout
 
-    case collect_from(waiting, deadline, budget, Seen.new_round(seen)) do
+    case collect_from(waiting, deadline, policy.budget, Seen.new_round(seen)) do
       # Only a session that answered this round can be retried: one that
       # expired or exited instead still holds an older result.
       {:done, seen} ->
         answered = Enum.filter(Map.keys(waiting), &MapSet.member?(seen.answered, &1))
-        retry_round(answered, prompt, retry, budget, attempt, seen)
+        retry_round(answered, prompt, policy, attempt, seen)
 
       stopped ->
         stopped
@@ -492,7 +481,13 @@ defmodule CrowdControl do
 
   # One delay for the round, the longest any retried session needs; a session
   # whose rate limit resets beyond `:max_delay_ms` keeps its result.
-  defp retry_round(pids, prompt, %Retry{max_retries: max} = retry, budget, attempt, seen)
+  defp retry_round(
+         pids,
+         prompt,
+         %{retry: %Retry{max_retries: max} = retry} = policy,
+         attempt,
+         seen
+       )
        when attempt < max do
     delays =
       for pid <- pids,
@@ -505,7 +500,7 @@ defmodule CrowdControl do
       delays == [] ->
         {:done, seen}
 
-      Seen.over?(seen, budget) ->
+      Seen.over?(seen, policy.budget) ->
         {:budget_exceeded, seen}
 
       true ->
@@ -520,11 +515,11 @@ defmodule CrowdControl do
         waiting =
           for {pid, _} <- delays, {:ok, turn} <- [resend(pid, prompt)], into: %{}, do: {pid, turn}
 
-        run_round(waiting, prompt, retry, budget, attempt + 1, seen)
+        run_round(waiting, prompt, policy, attempt + 1, seen)
     end
   end
 
-  defp retry_round(_pids, _prompt, _retry, _budget, _attempt, seen), do: {:done, seen}
+  defp retry_round(_pids, _prompt, _policy, _attempt, seen), do: {:done, seen}
 
   # `deadline` is an absolute `System.monotonic_time(:millisecond)` value, or
   # `:infinity`. Each non-result message recomputes the remaining wait against

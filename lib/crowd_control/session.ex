@@ -282,7 +282,11 @@ defmodule CrowdControl.Session do
   # --- Public API ---
 
   @doc "Start a session linked to the caller."
-  @spec start_link(keyword() | {:recover, String.t(), Backend.handle()}) :: GenServer.on_start()
+  @spec start_link(
+          keyword()
+          | {:recover, String.t(), Backend.handle()}
+          | {:launch, pid(), reference(), keyword()}
+        ) :: GenServer.on_start()
   def start_link({:recover, key, handle}), do: start_attachment(key, handle, nil)
 
   def start_link(opts) do
@@ -643,7 +647,17 @@ defmodule CrowdControl.Session do
     end
   end
 
+  # DynamicSupervisor serializes child starts. Acknowledge only the slot here;
+  # Fleet still waits for provisioning and the CLI handshake before returning.
+  def init({:launch, owner, ticket, opts}) do
+    {:ok, :starting, {:continue, {:launch, owner, ticket, opts}}}
+  end
+
   def init(opts) do
+    with {:ok, state} <- prepare_session(opts), do: start_turn(schedule_timeout(state), opts)
+  end
+
+  defp prepare_session(opts) do
     {backend, backend_opts} = Backend.resolve(opts)
 
     # Minted before provisioning so the sandbox can be labelled with it. See
@@ -706,7 +720,7 @@ defmodule CrowdControl.Session do
         control: control
       }
 
-      start_turn(schedule_timeout(state), opts)
+      {:ok, state}
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -1027,6 +1041,12 @@ defmodule CrowdControl.Session do
   end
 
   @impl true
+  def handle_continue({:launch, owner, ticket, opts}, :starting) do
+    CrowdControl.Fleet.launch(owner, ticket, fn -> prepare_launch(opts) end, fn state ->
+      start_turn(schedule_timeout(state), opts)
+    end)
+  end
+
   def handle_continue(:dispatch_control, state) do
     {:noreply, state |> dispatch_received() |> settle()}
   end
@@ -1114,6 +1134,8 @@ defmodule CrowdControl.Session do
   end
 
   @impl true
+  def terminate(_reason, :starting), do: :ok
+
   def terminate(reason, state) do
     if state.persist? and not clean_exit?(reason) do
       # Don't let a callback exception destroy a recoverable sandbox. Its
@@ -1128,6 +1150,14 @@ defmodule CrowdControl.Session do
   end
 
   # --- Private ---
+
+  # Match GenServer.start_link's argument-error result without terminating a
+  # running GenServer and logging its startup options in an OTP crash report.
+  defp prepare_launch(opts) do
+    prepare_session(opts)
+  rescue
+    error in ArgumentError -> {:stop, {error, __STACKTRACE__}}
+  end
 
   # These two options are resource-exhaustion guards, and Erlang term ordering
   # puts every number below every atom -- so `byte_size(x) > nil` is always

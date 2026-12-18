@@ -361,6 +361,15 @@ kubeconfig included, as its last message — then starts five children under
 `start_session/1` maps `{:error, :max_children}` to `{:error, :max_sessions_reached}`, so the
 `max_children` cap surfaces as a named condition rather than a supervisor internal.
 
+The supervisor reserves each slot immediately. The children provision concurrently;
+the caller waits until all are prepared before authorizing initial prompts, then
+accepts the batch once all handshakes and writes have succeeded. Until acceptance
+each child watches the caller and cleans up on cancellation. `:start_timeout`
+(default 900,000 ms per session) is separate from the turn deadline and
+`run_many/3`'s `:round_timeout` (default 60,000 ms). A provision still running
+after cancellation must finish before it can release its resource. Never assume
+a timed-out write was not delivered.
+
 A crashed session is not permission to run its initial prompt again. A local
 session ends. For a recoverable remote session, a configured reaper can attach
 to the surviving sandbox using its record and output cursor, without starting a
